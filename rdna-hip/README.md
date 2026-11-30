@@ -1,4 +1,4 @@
-# CosyVoice3 Native AMD RDNA 4 / RDNA 3 HIP Engine (`rdna-hip v1.0`)
+# CosyVoice3 Native AMD RDNA 4 / RDNA 3 HIP Engine (`rdna-hip v1.1`)
 
 Standalone, zero-GGML native AMD ROCm HIP inference engine for **CosyVoice3-2512** (Speech LLM + Flow-Matching DiT + native FP32 HiFT vocoder) with an optional native HIP **AP-BWE** 24 kHz → 48 kHz neural bandwidth extension stage.
 
@@ -6,10 +6,10 @@ Standalone, zero-GGML native AMD ROCm HIP inference engine for **CosyVoice3-2512
 
 | Field | Value |
 |---|---|
-| **Engine Version** | `rdna-hip v1.0` (`2026-11-30`) |
+| **Engine Version** | `rdna-hip v1.1` (`2026-12-01`) |
 | **Base TTS Model** | [FunAudioLLM/CosyVoice3-2512](https://github.com/FunAudioLLM/CosyVoice) (24 kHz native, Apache-2.0) |
 | **Optional 48 kHz BWE** | [AP-BWE 24k→48k](https://github.com/yxlu-0102/AP-BWE) (separate optional `.rbwe`, MIT) |
-| **Prebuilt Portable Bundle & Weights** | [Hugging Face: `Roland2531/CosyVoice3-2512-RDNA-HIP`](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP) (`bin/rdna_cosyvoice-v1.0-win64-rocm10.2-gfx1201.zip` all-in-one RX 9070 bundle, standalone `bin/rdna_cosyvoice.exe`, plus `.rcv3` & `.rbwe`) |
+| **Prebuilt Portable Bundle & Weights** | [Hugging Face: `Roland2531/CosyVoice3-2512-RDNA-HIP`](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP) (`bin/rdna_cosyvoice-v1.1-win64-rocm10.2-gfx1201.zip` all-in-one RX 9070 bundle, standalone `bin/rdna_cosyvoice.exe`, plus `.rcv3` & `.rbwe`) |
 | **Repository Branch** | [GitHub: `ruina37520198-a11y/cosyvoice.cpp` (`main`)](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/main) |
 | **Verified Hardware** | **AMD Radeon RX 9070 (`gfx1201`) hardware-verified** (Windows x64); RDNA 3 (`gfx1100–1103`) & `gfx1200` compiled + ISA zero-spill audited only |
 
@@ -21,9 +21,9 @@ Standalone, zero-GGML native AMD ROCm HIP inference engine for **CosyVoice3-2512
 
 | Architecture | Targets | Build / ISA Audit | Real-Silicon Hardware Test |
 |---|---|---|---|
-| **RDNA 4** | `gfx1201` (RX 9070 series) | Compiled + **72/72 kernels, `VGPR_Spill=0, SGPR_Spill=0`** | **Verified on AMD Radeon RX 9070** (Windows 11 x64, ROCm HIP + rocBLAS) |
-| **RDNA 4** | `gfx1200` | Compiled + **72/72 kernels, `VGPR_Spill=0, SGPR_Spill=0`** | **Not hardware-tested** (compile & ISA audit only) |
-| **RDNA 3** | `gfx1100`, `gfx1101`, `gfx1102`, `gfx1103` | Compiled + **72/72 kernels, `VGPR_Spill=0, SGPR_Spill=0`** | **Not hardware-tested** (compile & ISA audit only) |
+| **RDNA 4** | `gfx1201` (RX 9070 series) | Compiled + **80/80 kernels, `VGPR_Spill=0, SGPR_Spill=0`** | **Verified on AMD Radeon RX 9070** (Windows 11 x64, ROCm HIP + rocBLAS) |
+| **RDNA 4** | `gfx1200` | Compiled + **80/80 kernels, `VGPR_Spill=0, SGPR_Spill=0`** | **Not hardware-tested** (compile & ISA audit only) |
+| **RDNA 3** | `gfx1100`, `gfx1101`, `gfx1102`, `gfx1103` | Compiled + **80/80 kernels, `VGPR_Spill=0, SGPR_Spill=0`** | **Not hardware-tested** (compile & ISA audit only) |
 
 Please report RDNA 3 (`gfx110x`) or `gfx1200` real-hardware test results via GitHub Issues.
 
@@ -44,6 +44,16 @@ Please report RDNA 3 (`gfx110x`) or `gfx1200` real-hardware test results via Git
   - Dynamic per-request rank-4 Q/V ASMR LoRA hot-toggle (`--asmr-lora` (or env override)) with exact restoration (`max_abs_diff = 0.0`).
 - **OpenAI-Compatible HTTP Server + CLI:**
   - `GET /healthz`, `GET /v1/models`, `POST /v1/audio/speech` (`wav` and `pcm`, streaming & non-streaming), plus standalone one-shot CLI mode.
+
+---
+
+## What's New in `v1.1` (`2026-12-01`)
+
+- **Faster F16 Decode & `O(K)` Streaming Vocoder:** 4-row-per-warp F16/F32 GEMV (`x`-reuse + wide-K K-split for `down_proj`), 8-warp GQA decode attention, and `O(K)` streaming HiFT (`skip_mel`) + AP-BWE (`start24` + 53 ms right-context holdback) improve warm RX 9070 server RTF by ~14% (`0.150 -> 0.129 s/s` with 48 kHz BWE) and cut multi-chunk streaming HiFT/BWE latency by 2.5×–4.1×.
+- **Zero-Spill Bounded-VRAM Slow Speeds (`0.25–0.75`):** Overlap-discard chunked HiFT (`PAD_L=48, PAD_R=16` with exact global F0 and cumulative SineGen2 phase) plus post-request scratch shrinking keep RX 9070 VRAM completely flat (`~2,099 MiB` dedicated / `116 MiB` shared RAM) even on 100 s+ `speed=0.25` utterances (`23.6 s -> 4.8 s`, zero post-request degradation).
+- **Low-CPU Blocking GPU Sync:** `hipDeviceScheduleBlockingSync` eliminates busy-wait polling during GPU synthesis (active single-core CPU drops from ~89% to ~16–20% with zero latency regression).
+- **`O(L log L)` Min-Heap BPE Tokenizer:** Exact leftmost-tie-breaking BPE accelerates 4,096-character CJK runs from `~1.11 s` to `< 70 ms` (18/18 differential exact parity vs Python `regex`).
+- **Strict HTTP/CLI Boundary Hardening & Structured Errors:** Strict UTF-8 + RFC 8259 JSON validation (`400 invalid_json`), `413 Payload Too Large` / `431 Request Header Fields Too Large` with graceful TCP drain, pre-synthesis capacity & 2,048-token HTTP budget checks (`400 context_length_exceeded` / `400 input_too_long`), runtime token/KV exhaustion reporting (`500 token_limit_reached`), deferred streaming HTTP 200 headers with accurate mid-stream truncation & `sent_bytes` logging, unified CLI/HTTP parameter validation (`speed in [0.25, 4.0]`, `chunk_tokens >= 1`, strict unrecognized-flag & output-path pre-checks), and LIFO exception-safe async stream synchronization guards.
 
 ---
 
@@ -89,7 +99,7 @@ All numbers below are from actual runs on an AMD Radeon RX 9070 (`gfx1201`) reco
 
 1. **Windows x64 Only (currently):** Uses `build.ps1` and Winsock2 (`WS2_32.dll`). A Linux POSIX build is not yet implemented.
 2. **Pre-Encoded Voice Prompts Required:** `rdna_cosyvoice.exe` consumes pre-encoded `*_ref.gguf` voice prompts. To convert raw `.wav` recordings into `*_ref.gguf`, run `cosyvoice-cli --frontend-only` (from the parent `cosyvoice.cpp` build) with `campplus.onnx` and `speech_tokenizer_v3.onnx`.
-3. **Output Formats:** HTTP `/v1/audio/speech` outputs `wav` and `pcm` only (`mp3`, `opus`, `aac`, `flac`, `m4a` return HTTP `400 unsupported_format` to keep zero FFmpeg runtime dependencies).
+3. **Output Formats:** HTTP `/v1/audio/speech` outputs `wav` and `pcm` only (`mp3`, `opus`, `aac`, `flac`, `m4a`, `ogg` return HTTP `400 unsupported_format` to keep zero FFmpeg runtime dependencies).
 4. **GPU Fast-Sampler PRNG:** Default fast decode uses a deterministic GPU `SplitMix64` PRNG (reproducible per seed, distinct trajectory from CPU `std::mt19937`). Pass `--exact-cpu-rng` when strict `std::mt19937` parity is needed.
 
 ---
@@ -116,8 +126,8 @@ $env:ROCM_SDK_DEVEL = "C:\Program Files\AMD\ROCm\7.x"  # or pass -RocmRoot
 ### Option A: Download Prebuilt Portable Bundle & Standard Weights (Recommended)
 Download directly from Hugging Face: **[Roland2531/CosyVoice3-2512-RDNA-HIP](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP)**
 
-- **RX 9070 (`gfx1201`) Plug-and-Play (No ROCm SDK needed):** `bin/rdna_cosyvoice-v1.0-win64-rocm10.2-gfx1201.zip` (`214.54 MiB`) — bundles `rdna_cosyvoice.exe`, all 7 required ROCm 10.2 runtime DLLs (`amdhip64_7.dll`, `amd_comgr.dll`, `rocblas.dll`, `rocm_kpack.dll`, `libhipblaslt.dll`, `libtensilelite-host.dll`, `origami.dll`), `rocblas/library/`, `hipblaslt/library/gfx1201/`, `.kpack/blas_lib_gfx1201.kpack`, and AMD component licenses (verified under a stripped system-only `PATH`). Requires AMD Adrenalin driver + Microsoft VC++ 2015–2022 Redistributable (x64).
-- **Other RDNA 4 (`gfx1200`) / RDNA 3 (`gfx1100–1103`) or Existing ROCm Users:** `bin/rdna_cosyvoice.exe` (`2.74 MiB` standalone 6-arch fat binary) paired with a system ROCm runtime providing the 7 DLLs and GPU kernel libraries matching your `gfx` target.
+- **RX 9070 (`gfx1201`) Plug-and-Play (No ROCm SDK needed):** `bin/rdna_cosyvoice-v1.1-win64-rocm10.2-gfx1201.zip` (`214.60 MiB`) — bundles `rdna_cosyvoice.exe`, all 7 required ROCm 10.2 runtime DLLs (`amdhip64_7.dll`, `amd_comgr.dll`, `rocblas.dll`, `rocm_kpack.dll`, `libhipblaslt.dll`, `libtensilelite-host.dll`, `origami.dll`), `rocblas/library/`, `hipblaslt/library/gfx1201/`, `.kpack/blas_lib_gfx1201.kpack`, and AMD component licenses (verified under a stripped system-only `PATH`). Requires AMD Adrenalin driver + Microsoft VC++ 2015–2022 Redistributable (x64).
+- **Other RDNA 4 (`gfx1200`) / RDNA 3 (`gfx1100–1103`) or Existing ROCm Users:** `bin/rdna_cosyvoice.exe` (`2.99 MiB` standalone 6-arch fat binary) paired with a system ROCm runtime providing the 7 DLLs and GPU kernel libraries matching your `gfx` target.
 
 Verify checksums against [`SHA256SUMS.txt`](SHA256SUMS.txt).
 

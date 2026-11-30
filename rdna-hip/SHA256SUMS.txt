@@ -1,5 +1,5 @@
-b05d1e5cf7abb76fa55d66d6532df259507c00ceb251c227aeb97872c5501bd0  bin/rdna_cosyvoice-v1.0-win64-rocm10.2-gfx1201.zip  (224961238 bytes)
-298c79827f72f7adb9df950db5fd5076d4c9151fe54fc0ac50f0b523e3001d17  bin/rdna_cosyvoice.exe  (2873856 bytes)
+03e9b3ed8ed0503fe3e9587c0b9955244992864dca65afe247ded5a6b946f8f4  bin/rdna_cosyvoice-v1.1-win64-rocm10.2-gfx1201.zip  (225020633 bytes)
+ec1709af66d8afa92abd037b030d852079a89b0e01ebc955390f1eaf5ca5d0ce  bin/rdna_cosyvoice.exe  (3130880 bytes)
 a2139736fcc3e85eafa86bce56f4daacfa7987206ad34efa915512a16d384d3f  CosyVoice3_RDNA_F16.rcv3  (1512917952 bytes)
 437cbdc81678c105dc2274c188a0b92441f984ba46196ddee4d389458e4b6b32  CosyVoice3_RDNA_Q8I.rcv3  (1004440512 bytes)
 dea41d7fea55da58be6eca87800402d04b1ac27f4935ec83ec7b235f185b4653  AP_BWE_24k48k_F16.rbwe  (68720644 bytes)

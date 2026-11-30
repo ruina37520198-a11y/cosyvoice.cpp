@@ -747,7 +747,14 @@ struct DitEngine {
         cv3_linear(gs, *t_spk_w, d_spk_norm, d_spk_b, d_spks, 80, 1, 192, false, stream);
 
         // 2. Token concat [prompt_tokens, gen_tokens] -> input_embedding -> PreLookaheadLayer -> mu [T_mel, 80]
+        // Declare host transfer vectors BEFORE DitStreamSyncGuard so LIFO unwinding syncs GPU BEFORE freeing host memory!
         std::vector<int32_t> all_toks;
+        std::vector<float> mel;
+        struct DitStreamSyncGuard {
+            hipStream_t s;
+            bool synced = false;
+            ~DitStreamSyncGuard() { if (!synced) (void)hipStreamSynchronize(s); }
+        } stream_guard{stream, false};
         all_toks.reserve(ps.tokens.size() + gen_tokens.size());
         all_toks.insert(all_toks.end(), ps.tokens.begin(), ps.tokens.end());
         all_toks.insert(all_toks.end(), gen_tokens.begin(), gen_tokens.end());
@@ -761,7 +768,12 @@ struct DitEngine {
         const int T_mel = T_out * c.token_mel_ratio;
         const int mel_len1 = static_cast<int>(ps.mel_len1);
         if (T_out <= 0 || T_mel <= mel_len1) return {};
-        if (T_mel > max_mel) throw std::runtime_error("Flow T_mel exceeds max_mel (" + std::to_string(T_mel) + " > " + std::to_string(max_mel) + ")");
+        if (T_mel > max_mel) {
+            throw Cv3EngineError(
+                Cv3ErrorKind::ContextLengthExceeded, 400, "invalid_request_error", "input", "context_length_exceeded",
+                "Generated mel sequence exceeds Flow DiT capacity.",
+                "flow_t_mel=" + std::to_string(T_mel) + " max_mel=" + std::to_string(max_mel));
+        }
 
         HIP_CHECK(hipMemcpyAsync(d_toks, all_toks.data(), T_tok * sizeof(int32_t), hipMemcpyHostToDevice, stream));
         size_t n_emb = (size_t)T_tok * 80;
@@ -783,6 +795,7 @@ struct DitEngine {
 
         for (int s = 0; s < c.diffusion_steps; ++s) {
             if (cancel && cancel->load(std::memory_order_acquire)) {
+                (void)hipStreamSynchronize(stream);
                 reset_stream_state();
                 return {};
             }
@@ -842,10 +855,11 @@ struct DitEngine {
 
         // Extract generated mel [mel_len1 .. T_mel) -> [T_gen, 80]
         const int T_gen = T_mel - mel_len1;
-        std::vector<float> mel(static_cast<size_t>(T_gen) * 80);
+        mel.resize(static_cast<size_t>(T_gen) * 80);
         HIP_CHECK_KERNEL();
         HIP_CHECK(hipMemcpyAsync(mel.data(), d_x_mel + (size_t)mel_len1 * 80, mel.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
         HIP_CHECK(hipStreamSynchronize(stream));
+        stream_guard.synced = true;
 
         // Sacred Invariant #5: Streaming seam lock + cosine lookahead crossfade!
         if (streaming) {

@@ -377,6 +377,7 @@ struct DeferredWavWriter {
     bool raw_pcm = false;
     std::ofstream file;
     bool header_written = false;
+    bool open_failed = false;
     uint32_t total_samples = 0;
 
     DeferredWavWriter(std::string p, uint32_t sr, bool pcm_only = false)
@@ -386,7 +387,7 @@ struct DeferredWavWriter {
         if (!pcm || n == 0) return true; // ignore empty chunks; NEVER write header yet!
         if (!file.is_open()) {
             file = cv3_open_ofstream(path, std::ios::binary | std::ios::trunc);
-            if (!file) return false;
+            if (!file) { open_failed = true; return false; }
             if (!raw_pcm) {
                 auto hdr = cv3_build_wav_header(sample_rate, 0);
                 file.write(hdr.data(), 44);
@@ -442,6 +443,7 @@ struct SynthesizeOptions {
     float tau_r = -1.0f;
     float min_token_text_ratio = -1.0f;
     float max_token_text_ratio = -1.0f;
+    size_t max_total_text_tokens = 0; // 0 = unlimited (CLI); HTTP sets 2048 to bound single-request latency!
 
     std::atomic<bool>* cancel = nullptr;
     std::function<void(const char* stage, const char* phase, uint64_t samples, uint64_t accepted, uint64_t kv_len)> on_progress = nullptr;
@@ -471,6 +473,10 @@ struct RdnaCosyVoiceEngine {
     // Single Shared Scratch Slab reused sequentially by LLM, Flow DiT, and HiFT!
     void*  d_shared_scratch = nullptr;
     size_t shared_scratch_bytes = 0;
+    size_t base_scratch_bytes = 0;
+    int    base_llm_prefill = 1024;
+    int    base_dit_mel     = 2048;
+    int    base_hift_mel    = 1024;
 
     LlmEngine  llm;
     DitEngine  dit;
@@ -512,10 +518,11 @@ struct RdnaCosyVoiceEngine {
         HIP_CHECK(hipStreamCreate(&stream));
 
         // Compute single shared scratch slab size = max(LLM, DiT, HiFT) -> ZERO redundant scratch VRAM!
-        size_t sz_llm  = LlmEngine::required_scratch_bytes(1024);
-        size_t sz_dit  = DitEngine::required_scratch_bytes(2048);
-        size_t sz_hift = HiftEngine::required_scratch_bytes(1024);
+        size_t sz_llm  = LlmEngine::required_scratch_bytes(base_llm_prefill);
+        size_t sz_dit  = DitEngine::required_scratch_bytes(base_dit_mel);
+        size_t sz_hift = HiftEngine::required_scratch_bytes(base_hift_mel);
         shared_scratch_bytes = std::max({sz_llm, sz_dit, sz_hift});
+        base_scratch_bytes = shared_scratch_bytes;
         HIP_CHECK(hipMalloc(&d_shared_scratch, shared_scratch_bytes));
 
         // Optional runtime voice overlay (cosyvoice3-voice-overlay-v1 .gguf) patched directly on GPU!
@@ -805,9 +812,12 @@ struct RdnaCosyVoiceEngine {
         bool prefill_grew = false, dit_grew = false, hift_grew = false;
 
         if (need_prefill > llm.max_prefill) {
-            if (need_prefill > llm.max_seq)
-                throw std::runtime_error("Prefill sequence length exceeds max_llm_len (" +
-                    std::to_string(need_prefill) + " > " + std::to_string(llm.max_seq) + ")");
+            if (need_prefill > llm.max_seq) {
+                throw Cv3EngineError(
+                    Cv3ErrorKind::ContextLengthExceeded, 400, "invalid_request_error", "input", "context_length_exceeded",
+                    "Prefill sequence exceeds LLM capacity.",
+                    "prefill=" + std::to_string(need_prefill) + " max_seq=" + std::to_string(llm.max_seq));
+            }
             new_prefill = std::min(llm.max_seq, (need_prefill + 255) & ~255);
             prefill_grew = true;
         }
@@ -828,12 +838,17 @@ struct RdnaCosyVoiceEngine {
         size_t new_sz  = std::max({sz_llm, sz_dit, sz_hift, sz_bwe});
 
         if (new_sz > shared_scratch_bytes || d_shared_scratch == nullptr) {
-            // Pre-check against total GPU VRAM so we never trigger multi-GB WDDM system-RAM thrashing!
+            // Pre-check against BOTH total VRAM and actual free VRAM (with WDDM headroom) so
+            // Windows WDDM never quietly demotes d_shared_scratch into slow PCIe Shared System RAM!
             size_t free_vram = 0, total_vram = 0;
-            if (hipMemGetInfo(&free_vram, &total_vram) == hipSuccess && total_vram > 0 &&
-                new_sz > (total_vram / 2)) {
-                throw HipRuntimeError(hipErrorOutOfMemory,
-                    "[HIP ERROR] requested scratch exceeds safe GPU VRAM budget [out of memory]");
+            if (hipMemGetInfo(&free_vram, &total_vram) == hipSuccess && total_vram > 0) {
+                constexpr size_t WDDM_HEADROOM = 512ULL * 1024 * 1024;
+                size_t avail_after_free = free_vram + shared_scratch_bytes;
+                size_t safe_budget = (avail_after_free > WDDM_HEADROOM) ? (avail_after_free - WDDM_HEADROOM) : 0;
+                if (new_sz > (total_vram / 2) || new_sz > safe_budget) {
+                    throw HipRuntimeError(hipErrorOutOfMemory,
+                        "[HIP ERROR] requested scratch exceeds safe GPU VRAM budget [out of memory]");
+                }
             }
 
             // Exception-safe atomic swap: try allocating BEFORE freeing old slab; if we must free first
@@ -842,11 +857,13 @@ struct RdnaCosyVoiceEngine {
             hipError_t merr = hipMalloc(&new_slab, new_sz);
             if (merr == hipSuccess) {
                 HIP_CHECK(hipStreamSynchronize(stream));
+                llm.invalidate_graph();
                 if (d_shared_scratch) (void)hipFree(d_shared_scratch);
             } else {
                 const size_t old_sz = shared_scratch_bytes;
                 const int old_prefill = llm.max_prefill, old_dit = dit.max_mel, old_hift = hift.max_mel;
                 HIP_CHECK(hipStreamSynchronize(stream));
+                llm.invalidate_graph();
                 if (d_shared_scratch) {
                     (void)hipFree(d_shared_scratch);
                     d_shared_scratch = nullptr;
@@ -881,6 +898,41 @@ struct RdnaCosyVoiceEngine {
         }
     }
 
+    // Reclaim temporary high-water scratch VRAM & reset component bindings back to baseline after oversized requests!
+    void shrink_scratch_to_base() {
+        bwe.release_temp_wav();
+        if (base_scratch_bytes == 0 || !d_shared_scratch) return;
+        if (shared_scratch_bytes <= base_scratch_bytes) {
+            if (llm.max_prefill != base_llm_prefill || dit.max_mel != base_dit_mel || hift.max_mel != base_hift_mel) {
+                (void)hipStreamSynchronize(stream);
+                llm.bind_scratch(d_shared_scratch, base_llm_prefill);
+                dit.bind_scratch(d_shared_scratch, base_dit_mel);
+                hift.bind_scratch(d_shared_scratch, base_hift_mel);
+                if (bwe.loaded) bwe.bind_scratch(d_shared_scratch);
+            }
+            return;
+        }
+        (void)hipStreamSynchronize(stream);
+        llm.invalidate_graph();
+        (void)hipFree(d_shared_scratch);
+        d_shared_scratch = nullptr;
+        shared_scratch_bytes = 0;
+        void* base_slab = nullptr;
+        if (hipMalloc(&base_slab, base_scratch_bytes) == hipSuccess) {
+            d_shared_scratch = base_slab;
+            shared_scratch_bytes = base_scratch_bytes;
+            llm.bind_scratch(d_shared_scratch, base_llm_prefill);
+            dit.bind_scratch(d_shared_scratch, base_dit_mel);
+            hift.bind_scratch(d_shared_scratch, base_hift_mel);
+            if (bwe.loaded) bwe.bind_scratch(d_shared_scratch);
+        } else {
+            // Reset capacities so the next request cleanly re-allocates & rebinds instead of using freed pointers
+            llm.max_prefill = 0;
+            dit.max_mel = 0;
+            hift.max_mel = 0;
+        }
+    }
+
     void ensure_hift_capacity(int needed_mel) {
         ensure_scratch_capacity(0, 0, needed_mel);
     }
@@ -893,10 +945,12 @@ struct RdnaCosyVoiceEngine {
             hipError_t merr = hipMalloc(&new_slab, need_bwe);
             if (merr == hipSuccess) {
                 HIP_CHECK(hipStreamSynchronize(stream));
+                llm.invalidate_graph();
                 if (d_shared_scratch) (void)hipFree(d_shared_scratch);
             } else {
                 const size_t old_sz = shared_scratch_bytes;
                 HIP_CHECK(hipStreamSynchronize(stream));
+                llm.invalidate_graph();
                 if (d_shared_scratch) {
                     (void)hipFree(d_shared_scratch);
                     d_shared_scratch = nullptr;
@@ -923,6 +977,7 @@ struct RdnaCosyVoiceEngine {
             dit.bind_scratch(d_shared_scratch, dit.max_mel);
             hift.bind_scratch(d_shared_scratch, hift.max_mel);
         }
+        base_scratch_bytes = std::max(base_scratch_bytes, shared_scratch_bytes);
         bwe.lossless_low = lossless_low_band;
         bwe.init(rbwe_path, rb, stream, d_shared_scratch);
     }
@@ -1020,7 +1075,9 @@ struct RdnaCosyVoiceEngine {
             size_t total_frames = full_mel.size() / 80;
             if (total_frames == 0) return;
 
-            // 2. Sacred Invariant #6: 100% Native FP32 HiFT over full accumulated mel!
+            // 2. Sacred Invariant #6: 100% Native FP32 HiFT with O(K) streaming skip_mel + bounded scratch!
+            // Chunked overlap-discard runs automatically inside baseline scratch (~281 MB) whenever
+            // T_mel_scaled > hift.max_mel or streaming skips already-emitted prefix -> ZERO VRAM bloat & O(K) work!
             double scaled_d = (opts.speed != 1.0f) ? (static_cast<double>(total_frames) / static_cast<double>(opts.speed)) : static_cast<double>(total_frames);
             if (!std::isfinite(scaled_d) || scaled_d > 16384.0) {
                 throw HipRuntimeError(hipErrorOutOfMemory,
@@ -1028,8 +1085,6 @@ struct RdnaCosyVoiceEngine {
             }
             int T_mel_scaled = static_cast<int>(scaled_d);
             if (T_mel_scaled <= 0) return;
-            // Ensure HiFT scratch fits BOTH raw input frames (speed > 1) and resampled frames (speed < 1)!
-            ensure_scratch_capacity(0, 0, std::max(static_cast<int>(total_frames), T_mel_scaled));
             size_t need_hift_noise = (size_t)(T_mel_scaled + 16) * (size_t)model.cfg.scale_factor * 9;
             if (hift_noise_pool.size() < need_hift_noise) {
                 if (!generate_gaussian_noise(chunk_seed, need_hift_noise, hift_noise_pool, 0x41F79070u, opts.cancel)) {
@@ -1037,26 +1092,56 @@ struct RdnaCosyVoiceEngine {
                 }
             }
 
+            const size_t out_mul = bwe.loaded ? 2ull : 1ull;
+            const size_t wav24_need = wav_offset / out_mul;
+            const size_t bwe_pad24 = bwe.loaded ? 2560ull : 0ull; // 5120 @ 48kHz = 64 STFT frames > 27-frame RF + 16 Kaiser taps
+            const size_t hift_start24 = (wav24_need > bwe_pad24) ? (wav24_need - bwe_pad24) : 0ull;
+            const int req_skip_mel = (opts.stream && wav_offset > 0)
+                ? static_cast<int>(hift_start24 / static_cast<size_t>(model.cfg.scale_factor))
+                : 0;
+            const int eff_skip_mel = (req_skip_mel >= 128) ? req_skip_mel : 0;
+
+            size_t hift_base24 = 0;
             auto th0 = std::chrono::steady_clock::now();
-            auto full_pcm = hift.synthesize_pcm(
+            auto pcm_win = hift.synthesize_pcm(
                 full_mel.data(), static_cast<int>(total_frames), opts.speed,
-                rand_ini.data(), hift_noise_pool.data(), is_final);
+                rand_ini.data(), hift_noise_pool.data(), is_final, nullptr, nullptr, opts.cancel,
+                eff_skip_mel, &hift_base24);
             stats.hift_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
             if (opts.cancel && opts.cancel->load(std::memory_order_acquire)) {
                 stats.cancelled = true; cb_ok = false; return;
             }
 
-            // 2b. Optional Native RDNA-HIP AP-BWE 24kHz -> 48kHz Neural Bandwidth Extension!
-            if (bwe.loaded && !full_pcm.empty()) {
-                auto tb0 = std::chrono::steady_clock::now();
-                full_pcm = bwe.process_24k_to_48k(full_pcm.data(), full_pcm.size());
-                stats.bwe_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
+            // 2b. Optional Native RDNA-HIP AP-BWE 24kHz -> 48kHz Neural Bandwidth Extension (O(K) tail slice!)
+            size_t pcm_base_out = hift_base24;
+            if (bwe.loaded && !pcm_win.empty()) {
+                size_t slice24_local = (opts.stream && hift_start24 > hift_base24) ? (hift_start24 - hift_base24) : 0ull;
+                if (slice24_local < pcm_win.size()) {
+                    size_t bwe_base24 = hift_base24 + slice24_local;
+                    auto tb0 = std::chrono::steady_clock::now();
+                    pcm_win = bwe.process_24k_to_48k(pcm_win.data() + slice24_local, pcm_win.size() - slice24_local, opts.cancel);
+                    stats.bwe_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
+                    if (opts.cancel && opts.cancel->load(std::memory_order_acquire)) {
+                        stats.cancelled = true; cb_ok = false; return;
+                    }
+                    pcm_base_out = bwe_base24 * 2ull;
+                } else {
+                    pcm_win.clear();
+                    pcm_base_out = wav_offset;
+                }
             }
 
-            // 3. Crop already-emitted prefix, apply 20ms fade-in, measure seam continuity!
-            if (wav_offset < full_pcm.size()) {
-                float* new_ptr = full_pcm.data() + wav_offset;
-                size_t new_len = full_pcm.size() - wav_offset;
+            // 3. Crop already-emitted prefix, retain 53ms BWE right-context tail on non-final chunks,
+            //    apply 20ms fade-in, and measure seam continuity!
+            size_t total_out_end = pcm_base_out + pcm_win.size();
+            if (bwe.loaded && opts.stream && !is_final) {
+                constexpr size_t BWE_RIGHT_HOLDBACK_48K = 2560ull; // 32 STFT frames @ hop 80 (53.3ms) > 27-frame RF
+                total_out_end = (total_out_end > BWE_RIGHT_HOLDBACK_48K) ? (total_out_end - BWE_RIGHT_HOLDBACK_48K) : 0ull;
+            }
+            if (wav_offset < total_out_end) {
+                size_t local_off = (wav_offset > pcm_base_out) ? (wav_offset - pcm_base_out) : 0ull;
+                float* new_ptr = pcm_win.data() + local_off;
+                size_t new_len = total_out_end - wav_offset;
 
                 if (fade_processed < fade_samples) {
                     uint32_t fl = static_cast<uint32_t>(std::min<size_t>(fade_samples - fade_processed, new_len));
@@ -1100,11 +1185,24 @@ struct RdnaCosyVoiceEngine {
 
         // Run Speech LLM: zero-WDDM-sync GPU-Ras fast path for top_k<=64, exact CPU partial_sort path for exact_cpu_rng or top_k>64!
         if (opts.on_progress) opts.on_progress("compute_begin", "llm", 0, 0, 0);
+        const size_t base_acc_toks  = stats.llm_accepted_tokens;
+        const size_t base_emit_toks = stats.llm_emitted_tokens;
         auto tl0 = std::chrono::steady_clock::now();
+        bool llm_timer_active = true;
+        struct LlmTimerGuard {
+            double& llm_ms;
+            std::chrono::steady_clock::time_point& t0;
+            bool& active;
+            ~LlmTimerGuard() {
+                if (active) llm_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+        } llm_timer_guard{stats.llm_ms, tl0, llm_timer_active};
         LlmEngine::GenerateResult llm_res;
 
         if (!opts.exact_cpu_rng && model.cfg.top_k <= 64) {
             auto on_batch = [&](const std::vector<int>& emitted_so_far, size_t accepted_cnt, bool eos_reached) -> bool {
+                stats.llm_accepted_tokens = base_acc_toks + accepted_cnt;
+                stats.llm_emitted_tokens  = base_emit_toks + emitted_so_far.size();
                 if (opts.cancel && opts.cancel->load(std::memory_order_acquire)) {
                     stats.cancelled = true; cb_ok = false; return false;
                 }
@@ -1113,9 +1211,11 @@ struct RdnaCosyVoiceEngine {
                     // Pause LLM timer while Flow+HiFT runs on shared scratch slab!
                     auto t_pause = std::chrono::steady_clock::now();
                     stats.llm_ms += std::chrono::duration<double, std::milli>(t_pause - tl0).count();
+                    llm_timer_active = false;
                     render_vocoder_step(emitted_so_far, false);
                     next_trigger = emitted_so_far.size() + ct;
                     tl0 = std::chrono::steady_clock::now();
+                    llm_timer_active = true;
                 }
                 return cb_ok;
             };
@@ -1123,14 +1223,18 @@ struct RdnaCosyVoiceEngine {
                 prompt_text_toks, text_toks, prompt_speech_toks,
                 mode, prefix_toks, eop_id, chunk_seed, -1, 16, on_batch, opts.cancel);
             stats.llm_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
+            llm_timer_active = false;
         } else {
             auto on_step = [&](uint64_t samples_cnt, uint64_t emitted_cnt, uint64_t kv_len) {
+                stats.llm_accepted_tokens = base_acc_toks + static_cast<size_t>(samples_cnt);
+                stats.llm_emitted_tokens  = base_emit_toks + static_cast<size_t>(emitted_cnt);
                 if (opts.on_progress) opts.on_progress("sampling", "decode", samples_cnt, emitted_cnt, kv_len);
             };
             llm_res = llm.generate(
                 prompt_text_toks, text_toks, prompt_speech_toks,
                 mode, prefix_toks, eop_id, chunk_seed, -1, opts.cancel, on_step);
             stats.llm_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
+            llm_timer_active = false;
             // Simulate exact streaming chunk triggers if opts.stream
             if (!llm_res.cancelled && opts.stream && llm_res.emitted_tokens.size() > ct) {
                 for (size_t end_i = ct; end_i < llm_res.emitted_tokens.size() && cb_ok; end_i += ct) {
@@ -1144,8 +1248,8 @@ struct RdnaCosyVoiceEngine {
             stats.cancelled = true;
             return false;
         }
-        stats.llm_accepted_tokens += llm_res.accepted_tokens.size();
-        stats.llm_emitted_tokens  += llm_res.emitted_tokens.size();
+        stats.llm_accepted_tokens = base_acc_toks + llm_res.accepted_tokens.size();
+        stats.llm_emitted_tokens  = base_emit_toks + llm_res.emitted_tokens.size();
 
         if (!cb_ok || llm_res.emitted_tokens.empty()) return cb_ok && !llm_res.emitted_tokens.empty();
 
@@ -1162,11 +1266,23 @@ struct RdnaCosyVoiceEngine {
             SynthesizeStats* stats_out = nullptr) {
         auto t_start = std::chrono::steady_clock::now();
         SynthesizeStats stats{};
+        // Always flush accumulated stats AND reclaim any temporary oversized scratch even on exception!
+        struct RequestCleanupGuard {
+            RdnaCosyVoiceEngine* eng;
+            SynthesizeStats& st;
+            SynthesizeStats* out;
+            std::chrono::steady_clock::time_point t0;
+            ~RequestCleanupGuard() {
+                st.total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                if (out) *out = st;
+                eng->shrink_scratch_to_base();
+            }
+        } cleanup_guard{this, stats, stats_out, t_start};
 
         if (!std::isfinite(opts.speed) || opts.speed <= 0.0f)
             throw std::runtime_error("Synthesis speed must be finite and > 0");
         if (!d_shared_scratch)
-            ensure_scratch_capacity(llm.max_prefill, dit.max_mel, hift.max_mel);
+            ensure_scratch_capacity(base_llm_prefill, base_dit_mel, base_hift_mel);
 
         // RAII guard: restore model sampling config on exit even if exception/cancel occurs!
         Rcv3ModelConfig saved_cfg = model.cfg;
@@ -1184,11 +1300,12 @@ struct RdnaCosyVoiceEngine {
             set_asmr_enabled(opts.asmr_adapter);
         }
 
-        // 1. Clean text (strip emoji)
+        // 1. Clean text (strip emoji) & reject empty/whitespace-only input early
         std::string clean_text = cv3_text::strip_emoji(opts.text);
-        if (clean_text.empty()) {
-            if (stats_out) *stats_out = stats;
-            return false;
+        if (clean_text.empty() || cv3_is_all_whitespace_utf8(clean_text)) {
+            throw Cv3EngineError(
+                Cv3ErrorKind::EmptyInput, 400, "invalid_request_error", "input", "invalid_value",
+                "Input text contains no synthesizable content.", "empty_after_clean");
         }
 
         // 2. Resolve mode & build prompt_text / prompt_speech tokens
@@ -1222,43 +1339,110 @@ struct RdnaCosyVoiceEngine {
 
         // 3. Official Text Splitting for long utterances (matches cosyvoice-tts.cpp:131-300)
         std::vector<std::vector<int>> text_chunks;
+        uint64_t o_hdr = 1ull + prompt_text_toks.size() + (prompt_speech_toks.empty() ? 0ull : (1ull + prompt_speech_toks.size()));
+        float r_max = model.cfg.max_token_text_ratio;
+        size_t max_text_toks = ((uint64_t)llm.max_seq > o_hdr + 1 && r_max > 0.0f)
+            ? static_cast<size_t>(static_cast<float>(llm.max_seq - o_hdr - 1) / (1.0f + r_max))
+            : 0;
+        // Cap per-sentence chunk so DiT/HiFT stays comfortably within ~20s/chunk
+        max_text_toks = std::min<size_t>(max_text_toks, 140);
+
         if (!opts.split_text) {
             text_chunks.push_back(tokenizer.encode(clean_text, true));
         } else {
             auto frags = cv3_text::split_into_fragments(clean_text);
-            if (frags.size() <= 1) {
+            if (frags.size() <= 1 || max_text_toks == 0) {
                 text_chunks.push_back(tokenizer.encode(clean_text, true));
+            } else if (opts.fast_split) {
+                std::vector<std::vector<int>> ftoks;
+                for (const auto& f : frags) {
+                    auto tk = tokenizer.encode(f, true);
+                    if (!tk.empty()) ftoks.push_back(std::move(tk));
+                }
+                text_chunks = cv3_text::reassemble_token_chunks(ftoks, max_text_toks);
             } else {
-                uint64_t o = 1ull + prompt_text_toks.size() + (prompt_speech_toks.empty() ? 0ull : (1ull + prompt_speech_toks.size()));
-                float r = model.cfg.max_token_text_ratio;
-                size_t max_text_toks = ((uint64_t)llm.max_seq > o + 1 && r > 0.0f)
-                    ? static_cast<size_t>(static_cast<float>(llm.max_seq - o - 1) / (1.0f + r))
-                    : 0;
-                // Cap per-sentence chunk so DiT/HiFT stays comfortably within ~20s/chunk
-                max_text_toks = std::min<size_t>(max_text_toks, 140);
-                if (max_text_toks == 0) {
+                // Slow-split path: count tokens per fragment, reassemble strings, then re-tokenize each chunk
+                auto str_chunks = cv3_text::reassemble_string_chunks(frags, max_text_toks, [&](const std::string& f) {
+                    return tokenizer.encode(f, true).size();
+                });
+                if (str_chunks.size() <= 1) {
                     text_chunks.push_back(tokenizer.encode(clean_text, true));
-                } else if (opts.fast_split) {
-                    std::vector<std::vector<int>> ftoks;
-                    for (const auto& f : frags) {
-                        auto tk = tokenizer.encode(f, true);
-                        if (!tk.empty()) ftoks.push_back(std::move(tk));
-                    }
-                    text_chunks = cv3_text::reassemble_token_chunks(ftoks, max_text_toks);
                 } else {
-                    // Slow-split path: count tokens per fragment, reassemble strings, then re-tokenize each chunk
-                    auto str_chunks = cv3_text::reassemble_string_chunks(frags, max_text_toks, [&](const std::string& f) {
-                        return tokenizer.encode(f, true).size();
-                    });
-                    if (str_chunks.size() <= 1) {
-                        text_chunks.push_back(tokenizer.encode(clean_text, true));
+                    for (const auto& sc : str_chunks) {
+                        auto tk = tokenizer.encode(sc, true);
+                        if (!tk.empty()) text_chunks.push_back(std::move(tk));
+                    }
+                }
+            }
+            // Guard against punctuation-less long inputs exceeding max_text_toks
+            if (max_text_toks > 0) {
+                std::vector<std::vector<int>> bounded;
+                bounded.reserve(text_chunks.size());
+                for (auto& ch : text_chunks) {
+                    if (ch.size() <= max_text_toks) {
+                        bounded.push_back(std::move(ch));
                     } else {
-                        for (const auto& sc : str_chunks) {
-                            auto tk = tokenizer.encode(sc, true);
-                            if (!tk.empty()) text_chunks.push_back(std::move(tk));
+                        for (size_t off = 0; off < ch.size(); off += max_text_toks) {
+                            size_t len = std::min(max_text_toks, ch.size() - off);
+                            bounded.emplace_back(ch.begin() + off, ch.begin() + off + len);
                         }
                     }
                 }
+                text_chunks = std::move(bounded);
+            }
+        }
+
+        // 4. Pre-synthesis capacity & token-budget validation across ALL chunks BEFORE GPU work!
+        //    Ensures over-capacity / over-budget inputs fail fast (<5ms) instead of wasting GPU time!
+        size_t total_text_toks = 0;
+        for (const auto& ch : text_chunks) total_text_toks += ch.size();
+        if (total_text_toks == 0) {
+            throw Cv3EngineError(
+                Cv3ErrorKind::EmptyInput, 400, "invalid_request_error", "input", "invalid_value",
+                "Input text produced zero tokens.", "zero_text_tokens");
+        }
+        if (opts.max_total_text_tokens > 0 && total_text_toks > opts.max_total_text_tokens) {
+            throw Cv3EngineError(
+                Cv3ErrorKind::InputTooLong, 400, "invalid_request_error", "input", "input_too_long",
+                "Input text exceeds maximum tokenized length of " + std::to_string(opts.max_total_text_tokens) + " tokens.",
+                "text_toks=" + std::to_string(total_text_toks) + " limit=" + std::to_string(opts.max_total_text_tokens));
+        }
+        if ((uint64_t)llm.max_seq <= o_hdr + 1 || (opts.split_text && r_max > 0.0f && max_text_toks == 0)) {
+            throw Cv3EngineError(
+                Cv3ErrorKind::ContextLengthExceeded, 400, "invalid_request_error", "input", "context_length_exceeded",
+                "Prompt and instructions exceed LLM context capacity.",
+                "o_hdr=" + std::to_string(o_hdr) + " max_seq=" + std::to_string(llm.max_seq));
+        }
+        for (size_t ci = 0; ci < text_chunks.size(); ++ci) {
+            const auto& ch = text_chunks[ci];
+            if (ch.empty()) continue;
+            size_t need_prefill = 1ull + prompt_text_toks.size() + ch.size() + 1ull + prompt_speech_toks.size();
+            double min_d = std::floor(static_cast<double>(ch.size()) * static_cast<double>(model.cfg.min_token_text_ratio));
+            double max_d = std::floor(static_cast<double>(ch.size()) * static_cast<double>(model.cfg.max_token_text_ratio));
+            const size_t max_seq_sz = static_cast<size_t>(llm.max_seq);
+            const bool prefill_overflow = (need_prefill >= max_seq_sz);
+            const size_t avail_decode = prefill_overflow ? 0ull : (max_seq_sz - need_prefill);
+            if (prefill_overflow || !std::isfinite(min_d) || min_d < 0.0 || min_d >= static_cast<double>(avail_decode)) {
+                size_t min_log = (!std::isfinite(min_d) || min_d >= static_cast<double>(max_seq_sz))
+                    ? max_seq_sz : static_cast<size_t>(std::max(0.0, min_d));
+                throw Cv3EngineError(
+                    Cv3ErrorKind::ContextLengthExceeded, 400, "invalid_request_error", "input", "context_length_exceeded",
+                    "Input and prompt exceed LLM context capacity.",
+                    "chunk=" + std::to_string(ci) + " prefill=" + std::to_string(need_prefill) +
+                    " min_len=" + std::to_string(min_log) + " max_seq=" + std::to_string(llm.max_seq));
+            }
+            if (!std::isfinite(max_d) || max_d < 1.0 || max_d <= min_d + 1.0) {
+                std::string min_s = std::isfinite(min_d)
+                    ? std::to_string(static_cast<size_t>(std::min(std::max(0.0, min_d), static_cast<double>(max_seq_sz))))
+                    : "nonfinite";
+                std::string max_s = std::isfinite(max_d)
+                    ? std::to_string(static_cast<size_t>(std::min(std::max(0.0, max_d), static_cast<double>(max_seq_sz))))
+                    : "nonfinite";
+                throw Cv3EngineError(
+                    Cv3ErrorKind::TokenLimitReached, 500, "server_error", nullptr, "token_limit_reached",
+                    "TTS generation failed: speech token budget cannot reach stop token.",
+                    "chunk=" + std::to_string(ci) + " text_toks=" + std::to_string(ch.size()) +
+                    " min_len=" + min_s + " max_len=" + max_s);
             }
         }
 

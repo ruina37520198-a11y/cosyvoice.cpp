@@ -134,8 +134,10 @@ class JsonParser {
         ++p;
         out.clear();
         while (p < end) {
-            char c = *p++;
+            unsigned char uc = static_cast<unsigned char>(*p++);
+            char c = static_cast<char>(uc);
             if (c == '"') return true;
+            if (uc < 0x20u) return false; // RFC 8259: unescaped control chars U+0000..U+001F forbidden
             if (c == '\\') {
                 if (p >= end) return false;
                 char e = *p++;
@@ -149,10 +151,12 @@ class JsonParser {
                     case 'u': {
                         uint32_t u1 = 0;
                         if (!parse_hex4(u1)) return false;
-                        if (u1 >= 0xD800 && u1 <= 0xDBFF && p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
+                        if (u1 >= 0xDC00u && u1 <= 0xDFFFu) return false; // lone low surrogate
+                        if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+                            if (end - p < 6 || p[0] != '\\' || p[1] != 'u') return false; // unpaired high surrogate
                             p += 2;
                             uint32_t u2 = 0;
-                            if (!parse_hex4(u2) || u2 < 0xDC00 || u2 > 0xDFFF) return false;
+                            if (!parse_hex4(u2) || u2 < 0xDC00u || u2 > 0xDFFFu) return false;
                             u1 = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
                         }
                         append_utf8(out, u1);
@@ -407,21 +411,28 @@ public:
     ~DisconnectMonitor() { stop(); }
 };
 
-inline bool send_all(SOCKET s, const char* data, size_t len) {
+inline bool send_all(SOCKET s, const char* data, size_t len, size_t* out_sent = nullptr) {
     size_t sent = 0;
     while (sent < len) {
         int n = ::send(s, data + sent, static_cast<int>(std::min<size_t>(len - sent, 65536)), 0);
-        if (n <= 0) return false;
+        if (n <= 0) {
+            if (out_sent) *out_sent = sent;
+            return false;
+        }
         sent += static_cast<size_t>(n);
     }
+    if (out_sent) *out_sent = sent;
     return true;
 }
 
-inline bool send_chunk(SOCKET s, const char* data, size_t len) {
+inline bool send_chunk(SOCKET s, const char* data, size_t len, size_t* out_payload_sent = nullptr) {
+    if (out_payload_sent) *out_payload_sent = 0;
     if (len == 0) return true;
     char hdr[32];
     int hl = std::snprintf(hdr, sizeof(hdr), "%zx\r\n", len);
-    return send_all(s, hdr, (size_t)hl) && send_all(s, data, len) && send_all(s, "\r\n", 2);
+    if (!send_all(s, hdr, (size_t)hl)) return false;
+    if (!send_all(s, data, len, out_payload_sent)) return false;
+    return send_all(s, "\r\n", 2);
 }
 
 inline std::string openai_error_json(const std::string& msg, const std::string& type, const char* param, const char* code) {
@@ -442,6 +453,8 @@ inline const char* status_text(int st) {
         case 403: return "Forbidden";
         case 404: return "Not Found";
         case 409: return "Conflict";
+        case 413: return "Payload Too Large";
+        case 431: return "Request Header Fields Too Large";
         case 500: return "Internal Server Error";
         case 503: return "Service Unavailable";
         default:  return "OK";
@@ -486,6 +499,19 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
         ServerContext* c;
         std::shared_ptr<std::atomic<bool>> done;
         ~SockClose() {
+            // Graceful TCP half-close + brief unread drain prevents Windows Winsock RST
+            // from wiping out early 400/413/431 responses when client still had bytes in flight!
+            ::shutdown(s, SD_SEND);
+            char drain_buf[4096];
+            for (int iter = 0; iter < 32; ++iter) {
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(s, &rfds);
+                timeval tv{0, 10000}; // 10ms max wait per chunk
+                if (::select(0, &rfds, nullptr, nullptr, &tv) <= 0) break;
+                int r = ::recv(s, drain_buf, sizeof(drain_buf), 0);
+                if (r <= 0) break;
+            }
             if (c) {
                 std::lock_guard<std::mutex> lk(c->conn_mu);
                 c->active_sockets.erase(s);
@@ -511,7 +537,18 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
         raw.append(buf, n);
         hdr_end = raw.find("\r\n\r\n");
     }
-    if (hdr_end == std::string::npos) return;
+    if (hdr_end == std::string::npos) {
+        if (raw.size() >= 65536) {
+            send_response(sock, 431, "application/json",
+                openai_error_json("Request headers exceed maximum size of 64 KiB.", "invalid_request_error", nullptr, "headers_too_large"));
+        }
+        return;
+    }
+    if (hdr_end + 4 > 65536) {
+        send_response(sock, 431, "application/json",
+            openai_error_json("Request headers exceed maximum size of 64 KiB.", "invalid_request_error", nullptr, "headers_too_large"));
+        return;
+    }
 
     std::string head_part = raw.substr(0, hdr_end);
     std::string body = raw.substr(hdr_end + 4);
@@ -561,35 +598,38 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
         return (it == headers.end()) ? "" : it->second;
     };
 
-    std::string te_s = to_lower_ascii(get_hdr("transfer-encoding"));
-    if (!te_s.empty()) {
+    if (headers.find("transfer-encoding") != headers.end()) {
         send_response(sock, 400, "application/json",
             openai_error_json("Transfer-Encoding request bodies are not supported.", "invalid_request_error", nullptr, "unsupported_transfer_encoding"));
         return;
     }
 
-    if (to_lower_ascii(get_hdr("expect")) == "100-continue") {
-        const char* c100 = "HTTP/1.1 100 Continue\r\n\r\n";
-        (void)send_all(sock, c100, std::strlen(c100));
-    }
-
-    // Read remaining Content-Length body (strict digit-only parsing, cap at 4 MB)
-    std::string cl_s = get_hdr("content-length");
-    if (!cl_s.empty()) {
+    // Read remaining Content-Length body (distinguish absent vs empty; validate BEFORE sending 100 Continue!)
+    auto cl_it = headers.find("content-length");
+    if (cl_it != headers.end()) {
+        const std::string& cl_s = cl_it->second;
+        constexpr size_t MAX_BODY_BYTES = 4 * 1024 * 1024;
+        bool all_digits = !cl_s.empty();
+        bool too_large = false;
         size_t need = 0;
-        bool valid_cl = !cl_s.empty() && cl_s.size() <= 10;
         for (char c : cl_s) {
-            if (c < '0' || c > '9') { valid_cl = false; break; }
-            need = need * 10 + static_cast<size_t>(c - '0');
-            if (need > 4 * 1024 * 1024) break;
+            if (c < '0' || c > '9') { all_digits = false; break; }
+            if (!too_large) {
+                need = need * 10 + static_cast<size_t>(c - '0');
+                if (need > MAX_BODY_BYTES) too_large = true;
+            }
         }
-        if (!valid_cl) {
+        if (!all_digits) {
             send_response(sock, 400, "application/json", openai_error_json("Invalid Content-Length header.", "invalid_request_error", nullptr, "invalid_content_length"));
             return;
         }
-        if (need > 4 * 1024 * 1024) {
-            send_response(sock, 400, "application/json", openai_error_json("Request body too large.", "invalid_request_error", nullptr, "body_too_large"));
+        if (too_large) {
+            send_response(sock, 413, "application/json", openai_error_json("Request body too large.", "invalid_request_error", nullptr, "body_too_large"));
             return;
+        }
+        if (to_lower_ascii(get_hdr("expect")) == "100-continue") {
+            const char* c100 = "HTTP/1.1 100 Continue\r\n\r\n";
+            (void)send_all(sock, c100, std::strlen(c100));
         }
         while (body.size() < need) {
             int n = ::recv(sock, buf, sizeof(buf), 0);
@@ -597,6 +637,9 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
             body.append(buf, n);
         }
         if (body.size() > need) body.resize(need);
+    } else {
+        // Unframed request has zero body bytes regardless of TCP coalescing!
+        body.clear();
     }
 
     // ---- OPTIONS CORS ----
@@ -640,12 +683,14 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
     // ---- GET /aitable/progress/<32hex> ----
     if (method == "GET" && path.rfind("/aitable/progress/", 0) == 0) {
         if (remote_ip != "127.0.0.1" && remote_ip != "::1") {
-            send_response(sock, 403, "text/plain", "Forbidden");
+            send_response(sock, 403, "application/json",
+                openai_error_json("Progress endpoint is restricted to loopback clients.", "invalid_request_error", nullptr, "forbidden"));
             return;
         }
         std::string tok = path.substr(18);
         if (!valid_hex32(tok)) {
-            send_response(sock, 404, "text/plain", "Not Found");
+            send_response(sock, 404, "application/json",
+                openai_error_json("Progress trace not found.", "invalid_request_error", nullptr, "not_found"));
             return;
         }
         std::shared_ptr<ProgressRecord> rec;
@@ -653,7 +698,11 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
             std::lock_guard<std::mutex> lk(ctx->prog_mu);
             for (auto& r : ctx->progress_records) if (r->token == tok) { rec = r; break; }
         }
-        if (!rec) { send_response(sock, 404, "text/plain", "Not Found"); return; }
+        if (!rec) {
+            send_response(sock, 404, "application/json",
+                openai_error_json("Progress trace not found.", "invalid_request_error", nullptr, "not_found"));
+            return;
+        }
         send_response(sock, 200, "application/json", rec->to_json(), {{"Cache-Control", "no-store"}});
         return;
     }
@@ -687,6 +736,12 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
     if (method == "POST" && path == "/v1/audio/speech") {
         if (!check_auth()) return;
 
+        if (!cv3_is_valid_utf8(body)) {
+            send_response(sock, 400, "application/json",
+                openai_error_json("Request body is not valid UTF-8.", "invalid_request_error", nullptr, "invalid_json"));
+            return;
+        }
+
         JVal jbody;
         if (!JsonParser::parse(body, jbody) || !jbody.is_obj()) {
             send_response(sock, 400, "application/json",
@@ -715,6 +770,31 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
         std::string req_model, req_input, req_voice;
         if (!req_str("model", req_model) || !req_str("input", req_input) || !req_str("voice", req_voice)) return;
 
+        // Reject whitespace-only or emoji-only input cleanly with 400 instead of generating silence / 500
+        {
+            std::string stripped_in = cv3_text::strip_emoji(req_input);
+            if (stripped_in.empty() || cv3_is_all_whitespace_utf8(stripped_in)) {
+                send_response(sock, 400, "application/json",
+                    openai_error_json("Field must contain non-whitespace text: input",
+                                      "invalid_request_error", "input", "invalid_value"));
+                return;
+            }
+        }
+
+        // OpenAI /v1/audio/speech standard character limit (4096 Unicode code points)
+        {
+            size_t n_cp = 0;
+            for (unsigned char ch : req_input) {
+                if ((ch & 0xC0u) != 0x80u) ++n_cp;
+            }
+            if (n_cp > 4096) {
+                send_response(sock, 400, "application/json",
+                    openai_error_json("Input text exceeds maximum length of 4096 characters.",
+                                      "invalid_request_error", "input", "input_too_long"));
+                return;
+            }
+        }
+
         if (req_model != ctx->cfg.served_model_name) {
             send_response(sock, 400, "application/json",
                 openai_error_json("Model not found: " + req_model, "invalid_request_error", "model", "model_not_found"));
@@ -736,9 +816,9 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
             fmt = to_lower_ascii(jbody.at("response_format").s);
         }
         if (fmt != "wav" && fmt != "pcm") {
-            if (fmt != "mp3" && fmt != "opus" && fmt != "aac" && fmt != "flac" && fmt != "m4a") {
+            if (fmt != "mp3" && fmt != "opus" && fmt != "aac" && fmt != "flac" && fmt != "m4a" && fmt != "ogg") {
                 send_response(sock, 400, "application/json",
-                    openai_error_json("Unsupported response_format. Allowed standard values: mp3, opus, aac, flac, wav, pcm, m4a.",
+                    openai_error_json("Unsupported response_format. Allowed standard values: mp3, opus, aac, flac, wav, pcm, m4a, ogg.",
                                       "invalid_request_error", "response_format", "invalid_value"));
             } else {
                 send_response(sock, 400, "application/json",
@@ -755,6 +835,7 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
         sopts.fade_in = ctx->cfg.fade_in;
         sopts.split_text = ctx->cfg.split_text;
         sopts.fast_split = ctx->cfg.fast_split;
+        sopts.max_total_text_tokens = 2048;
 
         if (jbody.contains("speed")) {
             const auto& v = jbody.at("speed");
@@ -763,8 +844,8 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
                 return;
             }
             double d = v.as_double();
-            if (!std::isfinite(d) || d <= 0.0) {
-                send_response(sock, 400, "application/json", openai_error_json("Field must be > 0: speed", "invalid_request_error", "speed", "invalid_value"));
+            if (!std::isfinite(d) || d < 0.25 || d > 4.0) {
+                send_response(sock, 400, "application/json", openai_error_json("Field must be in [0.25, 4.0]: speed", "invalid_request_error", "speed", "invalid_value"));
                 return;
             }
             sopts.speed = (float)d;
@@ -800,11 +881,11 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
                 send_response(sock, 400, "application/json", openai_error_json("Field must be an integer: chunk_tokens", "invalid_request_error", "chunk_tokens", "invalid_type"));
                 return;
             }
-            if (v.i < 0 || (uint64_t)v.i > UINT32_MAX) {
-                send_response(sock, 400, "application/json", openai_error_json("Field must be in [0, 4294967295]: chunk_tokens", "invalid_request_error", "chunk_tokens", "invalid_value"));
+            if (v.i < 1 || (uint64_t)v.i > UINT32_MAX) {
+                send_response(sock, 400, "application/json", openai_error_json("Field must be in [1, 4294967295]: chunk_tokens", "invalid_request_error", "chunk_tokens", "invalid_value"));
                 return;
             }
-            if (v.i > 0) sopts.chunk_tokens = (uint32_t)v.i;
+            sopts.chunk_tokens = (uint32_t)v.i;
         }
         if (jbody.contains("asmr_adapter")) {
             if (!jbody.at("asmr_adapter").is_bool()) {
@@ -902,8 +983,8 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
                 return;
             }
             float f = static_cast<float>(v.as_double());
-            if (!std::isfinite(f) || f < 0.0f) {
-                send_response(sock, 400, "application/json", openai_error_json("Field must be >= 0: min_token_text_ratio", "invalid_request_error", "min_token_text_ratio", "invalid_value"));
+            if (!std::isfinite(f) || f < 0.0f || f > 1000.0f) {
+                send_response(sock, 400, "application/json", openai_error_json("Field must be in [0, 1000]: min_token_text_ratio", "invalid_request_error", "min_token_text_ratio", "invalid_value"));
                 return;
             }
             sopts.min_token_text_ratio = f;
@@ -916,8 +997,8 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
                 return;
             }
             float f = static_cast<float>(v.as_double());
-            if (!std::isfinite(f) || f < 0.0f) {
-                send_response(sock, 400, "application/json", openai_error_json("Field must be >= 0: max_token_text_ratio", "invalid_request_error", "max_token_text_ratio", "invalid_value"));
+            if (!std::isfinite(f) || f <= 0.0f || f > 1000.0f) {
+                send_response(sock, 400, "application/json", openai_error_json("Field must be in (0, 1000]: max_token_text_ratio", "invalid_request_error", "max_token_text_ratio", "invalid_value"));
                 return;
             }
             sopts.max_token_text_ratio = f;
@@ -1042,25 +1123,34 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
         sopts.cancel = &cancel_flag;
 
         if (sopts.stream) {
-            // Send HTTP 200 chunked headers first
-            std::ostringstream ho;
-            ho << "HTTP/1.1 200 OK\r\n"
-               << "Access-Control-Allow-Origin: *\r\n"
-               << "Connection: close\r\n"
-               << "Content-Type: " << content_type << "\r\n"
-               << "Transfer-Encoding: chunked\r\n";
-            for (const auto& [k, v] : resp_hdrs) ho << k << ": " << v << "\r\n";
-            ho << "\r\n";
-            std::string hstr = ho.str();
-            if (!send_all(sock, hstr.data(), hstr.size())) return;
-
+            bool http_hdr_sent = false;
             bool wav_hdr_sent = false;
             bool write_failed = false;
+            size_t sent_bytes = 0;
             uint32_t sr = (uint32_t)ctx->engine->output_sample_rate();
 
+            // Defer HTTP 200 chunked headers until first valid PCM arrives so pre-audio errors (capacity,
+            // token limit, OOM) return clean HTTP 400/500 JSON instead of a broken 0-byte 200 stream!
             // Sacred Invariant #7: Emit 44-byte streaming WAV header ATOMICALLY with first valid PCM chunk!
             auto on_pcm = [&](const float* pcm, size_t n) -> bool {
                 if (!pcm || n == 0) return true;
+                if (!http_hdr_sent) {
+                    std::ostringstream ho;
+                    ho << "HTTP/1.1 200 OK\r\n"
+                       << "Access-Control-Allow-Origin: *\r\n"
+                       << "Connection: close\r\n"
+                       << "Content-Type: " << content_type << "\r\n"
+                       << "Transfer-Encoding: chunked\r\n";
+                    for (const auto& [k, v] : resp_hdrs) ho << k << ": " << v << "\r\n";
+                    ho << "\r\n";
+                    std::string hstr = ho.str();
+                    if (!send_all(sock, hstr.data(), hstr.size())) {
+                        write_failed = true;
+                        cancel_flag.store(true, std::memory_order_release);
+                        return false;
+                    }
+                    http_hdr_sent = true;
+                }
                 std::string chunk_buf;
                 if (fmt == "wav" && !wav_hdr_sent) {
                     chunk_buf = cv3_build_wav_header(sr, 0x7FFFFFFFu);
@@ -1073,7 +1163,10 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
                     chunk_buf[off + 2 * i + 0] = static_cast<char>(v & 0xFF);
                     chunk_buf[off + 2 * i + 1] = static_cast<char>((v >> 8) & 0xFF);
                 }
-                if (!send_chunk(sock, chunk_buf.data(), chunk_buf.size())) {
+                size_t chunk_sent = 0;
+                bool send_ok = send_chunk(sock, chunk_buf.data(), chunk_buf.size(), &chunk_sent);
+                sent_bytes += chunk_sent;
+                if (!send_ok) {
                     write_failed = true;
                     cancel_flag.store(true, std::memory_order_release);
                     return false;
@@ -1083,18 +1176,34 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
 
             SynthesizeStats st{};
             bool ok = false;
+            int err_status = 500;
+            std::string err_type = "server_error";
+            const char* err_param = nullptr;
+            const char* err_code = "generation_failed";
+            std::string err_msg = "TTS generation failed.";
+            std::string err_detail;
             {
                 DisconnectMonitor disc_mon(sock, cancel_flag, ctx->stop_flag);
                 try {
                     ok = ctx->engine->synthesize_stream(vit->second, sopts, on_pcm, &st);
+                } catch (const Cv3EngineError& ce) {
+                    err_status = ce.http_status;
+                    err_type   = ce.error_type;
+                    err_param  = ce.param;
+                    err_code   = ce.error_code;
+                    err_msg    = ce.what();
+                    err_detail = ce.log_detail;
+                    ok = false;
                 } catch (const HipRuntimeError& he) {
-                    if (!ctx->cfg.quiet) std::fprintf(stderr, "[HTTP] stream synthesis failed (hip_error=%d)\n", (int)he.code);
+                    err_code   = he.is_oom() ? "gpu_out_of_memory" : "generation_failed";
+                    err_msg    = he.is_oom() ? "TTS generation failed: GPU out of memory." : "TTS generation failed.";
+                    err_detail = "hip_error=" + std::to_string(static_cast<int>(he.code));
                     ok = false;
                 } catch (const RocblasRuntimeError& re) {
-                    if (!ctx->cfg.quiet) std::fprintf(stderr, "[HTTP] stream synthesis failed (rocblas_error=%d)\n", (int)re.status);
+                    err_detail = "rocblas_error=" + std::to_string(static_cast<int>(re.status));
                     ok = false;
                 } catch (const std::exception&) {
-                    if (!ctx->cfg.quiet) std::fprintf(stderr, "[HTTP] stream synthesis failed (error_code=generation_failed)\n");
+                    err_detail = "exception";
                     ok = false;
                 }
                 disc_mon.stop();
@@ -1102,14 +1211,36 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
             if (prog && (cancel_flag.load(std::memory_order_acquire) || st.cancelled)) {
                 prog->update("compute_end", "llm", st.llm_accepted_tokens, st.llm_emitted_tokens, (uint64_t)ctx->engine->llm.cur_kv_len, true);
             }
-            if (ok && !write_failed && !cancel_flag.load(std::memory_order_acquire)) {
+            bool term_sent = false;
+            if (ok && http_hdr_sent && !write_failed && !cancel_flag.load(std::memory_order_acquire)) {
                 // Exact RFC 7230 terminal chunk ONLY on clean completion!
-                (void)send_all(sock, "0\r\n\r\n", 5);
+                if (!send_all(sock, "0\r\n\r\n", 5)) {
+                    write_failed = true;
+                    ok = false;
+                    err_detail = "terminal_chunk_send_failed";
+                } else {
+                    term_sent = true;
+                }
+            } else if (!http_hdr_sent && !write_failed && !cancel_flag.load(std::memory_order_acquire) && !st.cancelled) {
+                ok = false;
+                send_response(sock, err_status, "application/json",
+                    openai_error_json(err_msg, err_type, err_param, err_code), resp_hdrs);
             }
             if (!ctx->cfg.quiet) {
-                std::printf("[HTTP] POST /v1/audio/speech (stream %s) | voice=%s | %zu toks | llm=%.0fms flow=%.0fms hift=%.0fms ttfa=%.0fms total=%.0fms ok=%d cancelled=%d\n",
-                            fmt.c_str(), req_voice.c_str(), st.llm_emitted_tokens,
-                            st.llm_ms, st.flow_ms, st.hift_ms, st.first_chunk_ms, st.total_ms, ok ? 1 : 0, st.cancelled ? 1 : 0);
+                if (http_hdr_sent && !term_sent) {
+                    const char* trunc_reason = write_failed ? "write_failed"
+                        : ((cancel_flag.load(std::memory_order_acquire) || st.cancelled) ? "cancelled" : err_code);
+                    std::fprintf(stderr, "[HTTP] stream synthesis failed mid-stream (wire_status=200 truncated=1 error_code=%s detail=%s)\n",
+                                 trunc_reason, err_detail.empty() ? "none" : err_detail.c_str());
+                } else if (!ok && !http_hdr_sent && !cancel_flag.load(std::memory_order_acquire) && !st.cancelled) {
+                    std::fprintf(stderr, "[HTTP] stream synthesis failed (status=%d error_code=%s detail=%s)\n",
+                                 err_status, err_code, err_detail.empty() ? "none" : err_detail.c_str());
+                }
+            }
+            if (!ctx->cfg.quiet) {
+                std::printf("[HTTP] POST /v1/audio/speech (stream %s) | voice=%s | %zu toks | bytes=%zu | llm=%.0fms flow=%.0fms hift=%.0fms bwe=%.0fms ttfa=%.0fms total=%.0fms ok=%d cancelled=%d\n",
+                            fmt.c_str(), req_voice.c_str(), st.llm_emitted_tokens, sent_bytes,
+                            st.llm_ms, st.flow_ms, st.hift_ms, st.bwe_ms, st.first_chunk_ms, st.total_ms, ok ? 1 : 0, st.cancelled ? 1 : 0);
                 std::fflush(stdout);
             }
             return;
@@ -1118,17 +1249,33 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
             std::vector<float> pcm;
             SynthesizeStats st{};
             bool ok = false;
-            bool is_oom = false;
+            int err_status = 500;
+            std::string err_type = "server_error";
+            const char* err_param = nullptr;
+            const char* err_code = "generation_failed";
+            std::string err_msg = "TTS generation failed.";
             {
                 DisconnectMonitor disc_mon(sock, cancel_flag, ctx->stop_flag);
                 try {
                     ok = ctx->engine->synthesize(vit->second, sopts, pcm, &st);
+                } catch (const Cv3EngineError& ce) {
+                    err_status = ce.http_status;
+                    err_type   = ce.error_type;
+                    err_param  = ce.param;
+                    err_code   = ce.error_code;
+                    err_msg    = ce.what();
+                    if (!ctx->cfg.quiet) {
+                        std::fprintf(stderr, "[HTTP] sync synthesis failed (status=%d error_code=%s detail=%s)\n",
+                                     ce.http_status, ce.error_code, ce.log_detail.empty() ? "none" : ce.log_detail.c_str());
+                    }
+                    ok = false;
                 } catch (const HipRuntimeError& he) {
-                    is_oom = he.is_oom();
-                    if (!ctx->cfg.quiet) std::fprintf(stderr, "[HTTP] sync synthesis failed (hip_error=%d)\n", (int)he.code);
+                    err_code = he.is_oom() ? "gpu_out_of_memory" : "generation_failed";
+                    err_msg  = he.is_oom() ? "TTS generation failed: GPU out of memory." : "TTS generation failed.";
+                    if (!ctx->cfg.quiet) std::fprintf(stderr, "[HTTP] sync synthesis failed (hip_error=%d error_code=%s)\n", (int)he.code, err_code);
                     ok = false;
                 } catch (const RocblasRuntimeError& re) {
-                    if (!ctx->cfg.quiet) std::fprintf(stderr, "[HTTP] sync synthesis failed (rocblas_error=%d)\n", (int)re.status);
+                    if (!ctx->cfg.quiet) std::fprintf(stderr, "[HTTP] sync synthesis failed (rocblas_error=%d error_code=generation_failed)\n", (int)re.status);
                     ok = false;
                 } catch (const std::exception&) {
                     if (!ctx->cfg.quiet) std::fprintf(stderr, "[HTTP] sync synthesis failed (error_code=generation_failed)\n");
@@ -1141,9 +1288,8 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
                 return;
             }
             if (!ok || pcm.empty()) {
-                std::string err_msg = is_oom ? "TTS generation failed: GPU out of memory." : "TTS generation failed.";
-                send_response(sock, 500, "application/json",
-                    openai_error_json(err_msg, "server_error", nullptr, "generation_failed"), resp_hdrs);
+                send_response(sock, err_status, "application/json",
+                    openai_error_json(err_msg, err_type, err_param, err_code), resp_hdrs);
                 return;
             }
             std::string payload;
@@ -1158,9 +1304,9 @@ inline void handle_client(SOCKET sock, std::string remote_ip, ServerContext* ctx
             }
             send_response(sock, 200, content_type, payload, resp_hdrs);
             if (!ctx->cfg.quiet) {
-                std::printf("[HTTP] POST /v1/audio/speech (sync %s) | voice=%s | %zu toks | llm=%.0fms flow=%.0fms hift=%.0fms total=%.0fms\n",
+                std::printf("[HTTP] POST /v1/audio/speech (sync %s) | voice=%s | %zu toks | llm=%.0fms flow=%.0fms hift=%.0fms bwe=%.0fms total=%.0fms\n",
                             fmt.c_str(), req_voice.c_str(), st.llm_emitted_tokens,
-                            st.llm_ms, st.flow_ms, st.hift_ms, st.total_ms);
+                            st.llm_ms, st.flow_ms, st.hift_ms, st.bwe_ms, st.total_ms);
                 std::fflush(stdout);
             }
             return;

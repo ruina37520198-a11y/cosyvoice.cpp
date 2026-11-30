@@ -4,6 +4,7 @@
 #include "rdna_cv3_format.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -631,17 +632,261 @@ struct HiftEngine {
         std::vector<float> excitation;
     };
 
+    // Overlap-discard chunked HiFT for long / slow-speed utterances (T_mel > max_mel) and O(K) streaming skip_mel:
+    // Keeps GPU scratch strictly bounded at baseline (~281 MB, 0 extra VRAM, 0 WDDM Shared-RAM spill!)
+    // while preserving bit-exact global F0, exact global cumulative SineGen2 phase, and seamless PCM!
+    std::vector<float> synthesize_pcm_chunked(
+            const float* mel_t80, int T_in, int T_mel,
+            const float* rand_ini_9, const float* hift_noise,
+            bool finalize, std::atomic<bool>* cancel,
+            int skip_mel = 0, size_t* out_start_sample = nullptr) {
+        if (out_start_sample) *out_start_sample = 0;
+        const auto& c = model->cfg;
+        const int c0_pad = causal_pad_len(f0_cond[0].K, 1); // 3
+        const int cp_pad = causal_pad_len(conv_pre.K, 1);   // 4
+        if (!finalize && T_mel <= c0_pad + cp_pad) return {};
+
+        const int T_f0 = finalize ? T_mel : (T_mel - c0_pad);
+        if (T_f0 <= 0) return {};
+        const int T_x_pre_total = finalize ? T_f0 : (T_f0 - cp_pad);
+        if (T_x_pre_total <= 0) return {};
+        const int N_valid_mel = finalize ? T_x_pre_total : std::max(0, T_x_pre_total - 1);
+        if (N_valid_mel <= 0) return {};
+        const int v0_start = std::max(0, std::min(skip_mel, N_valid_mel));
+        if (out_start_sample) *out_start_sample = static_cast<size_t>(v0_start) * c.scale_factor;
+        if (v0_start >= N_valid_mel) return {};
+
+        constexpr int F0_PAD_L = 16;
+        constexpr int F0_PAD_R = 8;
+        constexpr int DEC_PAD_L = 48;
+        constexpr int DEC_PAD_R = 16;
+        if (max_mel < DEC_PAD_L + DEC_PAD_R + 16)
+            throw std::runtime_error("HiFT max_mel too small for overlap-discard chunking");
+
+        // Declare ALL host DMA buffers BEFORE HiftStreamSyncGuard so LIFO unwinding ALWAYS syncs GPU before freeing host RAM!
+        const int n_harm = c.nb_harmonics + 1;
+        std::vector<float> mel_buf;
+        std::vector<float> h_f0((size_t)T_f0, 0.0f);
+        std::vector<float> pcm(static_cast<size_t>(N_valid_mel - v0_start) * c.scale_factor, 0.0f);
+        std::vector<float> win_phase((size_t)n_harm * max_mel);
+        struct HiftStreamSyncGuard {
+            hipStream_t s;
+            bool synced = false;
+            ~HiftStreamSyncGuard() { if (!synced) (void)hipStreamSynchronize(s); }
+        } stream_guard{stream, false};
+
+        // 1. Exact bilinear speed resampling on host (matches hift_mel_speed_tc_kernel bit-for-bit)
+        const float* mel_src = mel_t80;
+        if (T_mel != T_in) {
+            mel_buf.resize((size_t)T_mel * 80);
+            const float sf = (float)T_mel / (float)T_in;
+            for (int t = 0; t < T_mel; ++t) {
+                float x = ((float)t + 0.5f) / sf - 0.5f;
+                int x0 = std::max(0, std::min((int)std::floor(x), T_in - 1));
+                int x1 = std::max(0, std::min((int)std::floor(x) + 1, T_in - 1));
+                float dx = std::max(0.0f, std::min(x - (float)x0, 1.0f));
+                const float* r0 = mel_t80 + (size_t)x0 * 80;
+                const float* r1 = mel_t80 + (size_t)x1 * 80;
+                float* dst = mel_buf.data() + (size_t)t * 80;
+                for (int ch = 0; ch < 80; ++ch) dst[ch] = std::fma(r1[ch] - r0[ch], dx, r0[ch]);
+            }
+            mel_src = mel_buf.data();
+        }
+
+        // 2. Exact global F0 predictor in overlap-discard chunks (total F0 RF: 8 left, 3 right)
+        {
+            const int f0_step = max_mel - F0_PAD_L - F0_PAD_R;
+            for (int v0 = 0; v0 < T_f0; v0 += f0_step) {
+                if (cancel && cancel->load(std::memory_order_acquire)) {
+                    (void)hipStreamSynchronize(stream);
+                    stream_guard.synced = true;
+                    return {};
+                }
+                const int v1 = std::min(T_f0, v0 + f0_step);
+                const int f_start = std::max(0, v0 - F0_PAD_L);
+                const int f_end = std::min(T_mel, v1 + F0_PAD_R);
+                const int T_w = f_end - f_start;
+                const int win_rpad = (f_end == T_mel && finalize) ? c0_pad : 0;
+
+                HIP_CHECK(hipMemcpyAsync(d_mel_tc, mel_src + (size_t)f_start * 80,
+                                         (size_t)T_w * 80 * sizeof(float), hipMemcpyHostToDevice, stream));
+                int T_f0_w = run_conv1d_tc<1>(f0_cond[0], d_mel_tc, d_feat_a, T_w, 1, 1, 0, win_rpad);
+                run_conv1d_tc<1>(f0_cond[1], d_feat_a, d_feat_b, T_f0_w, 1, 1, causal_pad_len(f0_cond[1].K, 1), 0);
+                run_conv1d_tc<1>(f0_cond[2], d_feat_b, d_feat_a, T_f0_w, 1, 1, causal_pad_len(f0_cond[2].K, 1), 0);
+                run_conv1d_tc<1>(f0_cond[3], d_feat_a, d_feat_b, T_f0_w, 1, 1, causal_pad_len(f0_cond[3].K, 1), 0);
+                run_conv1d_tc<1>(f0_cond[4], d_feat_b, d_feat_a, T_f0_w, 1, 1, causal_pad_len(f0_cond[4].K, 1), 0);
+                run_conv1d_tc<3>(f0_cls,     d_feat_a, d_f0,     T_f0_w, 1, 1, 0, 0);
+
+                const int copy_off = v0 - f_start;
+                const int copy_len = v1 - v0;
+                HIP_CHECK(hipMemcpyAsync(h_f0.data() + v0, d_f0 + copy_off,
+                                         (size_t)copy_len * sizeof(float), hipMemcpyDeviceToHost, stream));
+            }
+            HIP_CHECK(hipStreamSynchronize(stream));
+        }
+
+        // 3. Exact global cumulative SineGen2 phase on host (matches hift_sinegen_phase_kernel)
+        std::vector<float> h_phase((size_t)n_harm * T_f0, 0.0f);
+        {
+            const float sf_f = (float)c.scale_factor;
+            const int T_wav_total = T_f0 * c.scale_factor;
+            for (int k = 0; k < n_harm; ++k) {
+                const float mult = (float)(k + 1) / (float)c.sample_rate;
+                const float r_ini = rand_ini_9[k];
+                float cum = 0.0f;
+                float* p_row = h_phase.data() + (size_t)k * T_f0;
+                for (int i = 0; i < T_f0; ++i) {
+                    float x = ((float)i + 0.5f) * sf_f - 0.5f;
+                    int x0 = std::max(0, std::min((int)std::floor(x), T_wav_total - 1));
+                    int x1 = std::max(0, std::min((int)std::floor(x) + 1, T_wav_total - 1));
+                    float dx = std::max(0.0f, std::min(x - (float)x0, 1.0f));
+                    auto rad_at = [&](int t) -> float {
+                        float r = h_f0[t / c.scale_factor] * mult;
+                        r -= std::floor(r);
+                        if (t == 0) r += r_ini;
+                        return r;
+                    };
+                    float rd = rad_at(x0) * (1.0f - dx) + rad_at(x1) * dx;
+                    cum += rd;
+                    float frac1 = cum - std::floor(cum);
+                    float ph = frac1 * sf_f;
+                    ph = (ph - std::floor(ph)) * (2.0f * CV3_PI);
+                    p_row[i] = ph;
+                }
+            }
+        }
+
+        // 4. Overlap-discard HiFT decoder inside baseline scratch (left RF ~26 mel, right RF ~5 mel)
+        const int dec_step = max_mel - DEC_PAD_L - DEC_PAD_R;
+
+        const int sd_strides[3] = {15, 3, 1};
+        for (int v0 = v0_start; v0 < N_valid_mel; v0 += dec_step) {
+            if (cancel && cancel->load(std::memory_order_acquire)) {
+                (void)hipStreamSynchronize(stream);
+                stream_guard.synced = true;
+                return {};
+            }
+            const int v1 = std::min(N_valid_mel, v0 + dec_step);
+            const int f_start = std::max(0, v0 - DEC_PAD_L);
+            const int f_end = std::min(T_f0, v1 + DEC_PAD_R);
+            const int T_f0_w = f_end - f_start;
+            const bool win_finalize = (f_end == T_f0 && finalize);
+            const int T_wav_w = T_f0_w * c.scale_factor;
+            const size_t n_noise_w = (size_t)T_wav_w * n_harm;
+            if (T_f0_w > max_mel || n_noise_w > feat_cap_elems)
+                throw std::runtime_error("HiFT chunk window exceeds scratch capacity");
+
+            // Upload sliced mel, F0, global harmonic phase, and noise
+            HIP_CHECK(hipMemcpyAsync(d_mel_tc, mel_src + (size_t)f_start * 80,
+                                     (size_t)T_f0_w * 80 * sizeof(float), hipMemcpyHostToDevice, stream));
+            HIP_CHECK(hipMemcpyAsync(d_f0, h_f0.data() + f_start,
+                                     (size_t)T_f0_w * sizeof(float), hipMemcpyHostToDevice, stream));
+            for (int k = 0; k < n_harm; ++k) {
+                std::memcpy(win_phase.data() + (size_t)k * T_f0_w,
+                            h_phase.data() + (size_t)k * T_f0 + f_start,
+                            (size_t)T_f0_w * sizeof(float));
+            }
+            HIP_CHECK(hipMemcpyAsync(d_phase, win_phase.data(),
+                                     (size_t)n_harm * T_f0_w * sizeof(float), hipMemcpyHostToDevice, stream));
+            HIP_CHECK(hipMemcpyAsync(d_noise,
+                                     hift_noise + (size_t)f_start * c.scale_factor * n_harm,
+                                     n_noise_w * sizeof(float), hipMemcpyHostToDevice, stream));
+
+            hift_source_excitation_kernel<<<(T_wav_w + 255) / 256, 256, 0, stream>>>(
+                d_f0, d_phase, d_noise, src_lin.w, src_lin.b, d_excit,
+                T_f0_w, c.scale_factor, c.nsf_alpha, c.nsf_sigma, (float)c.nsf_voiced_threshold);
+
+            const int T_stft_full_w = T_wav_w / c.hop_len + 1;
+            hift_stft16_tc_kernel<<<(T_stft_full_w + 255) / 256, 256, 0, stream>>>(d_excit, d_stft, T_wav_w, T_stft_full_w);
+            const int T_stft_w = win_finalize ? T_stft_full_w : (T_stft_full_w - (c.scale_factor / c.hop_len) * cp_pad);
+            if (T_stft_w <= 0) continue;
+
+            int T_x = run_conv1d_tc<0>(conv_pre, d_mel_tc, d_feat_a, T_f0_w, 1, 1, 0, win_finalize ? cp_pad : 0);
+            if (T_x <= 0) continue;
+            int C_x = conv_pre.C_out;
+
+            for (int i = 0; i < 3; ++i) {
+                size_t n4_cur = ((size_t)T_x * C_x) >> 2;
+                hift_leaky_relu_f4_kernel<<<(n4_cur + 255) / 256, 256, 0, stream>>>(
+                    reinterpret_cast<float4*>(d_feat_a), c.lrelu_slope, n4_cur);
+
+                int rate = c.upsample_rates[i];
+                int T_up = T_x * rate;
+                size_t n4_up = ((size_t)T_up * C_x) >> 2;
+                hift_upsample_nearest_tc_f4_kernel<<<(n4_up + 255) / 256, 256, 0, stream>>>(
+                    reinterpret_cast<const float4*>(d_feat_a), reinterpret_cast<float4*>(d_feat_b),
+                    C_x >> 2, T_x, rate);
+                T_x = run_conv1d_tc<0>(ups[i], d_feat_b, d_feat_a, T_up, 1, 1, ups[i].K - 1, 0);
+                C_x = ups[i].C_out;
+
+                if (i == 2) {
+                    size_t n4_ref = ((size_t)(T_x + 1) * C_x) >> 2;
+                    hift_pad_reflect_left1_tc_f4_kernel<<<(n4_ref + 255) / 256, 256, 0, stream>>>(
+                        reinterpret_cast<const float4*>(d_feat_a), reinterpret_cast<float4*>(d_feat_b),
+                        C_x >> 2, T_x);
+                    T_x += 1;
+                    HIP_CHECK(hipMemcpyAsync(d_feat_a, d_feat_b, n4_ref * 16, hipMemcpyDeviceToDevice, stream));
+                }
+
+                int sd_s = sd_strides[i];
+                int sd_lpad = (i < 2) ? (sd_s - 1) : causal_pad_len(src_downs[i].K, 1);
+                int T_si = run_conv1d_tc<0>(src_downs[i], d_stft, d_feat_b, T_stft_w, sd_s, 1, sd_lpad, 0);
+                run_resblock_tc(src_rbs[i], d_feat_b, d_feat_b, d_feat_c, d_feat_d, C_x, T_si);
+                size_t n_x = (size_t)T_x * C_x;
+                size_t n4_x = n_x >> 2;
+                hift_add_inplace_f4_kernel<<<(n4_x + 255) / 256, 256, 0, stream>>>(
+                    reinterpret_cast<float4*>(d_feat_a), reinterpret_cast<float4*>(d_feat_b), n4_x);
+
+                run_resblock_tc(rbs[i * 3 + 0], d_feat_a, d_feat_b, d_feat_c, d_feat_d, C_x, T_x);
+                run_resblock_tc(rbs[i * 3 + 1], d_feat_a, d_feat_c, d_feat_d, d_feat_d + n_x, C_x, T_x);
+                hift_add_inplace_f4_kernel<<<(n4_x + 255) / 256, 256, 0, stream>>>(
+                    reinterpret_cast<float4*>(d_feat_b), reinterpret_cast<float4*>(d_feat_c), n4_x);
+                run_resblock_tc(rbs[i * 3 + 2], d_feat_a, d_feat_a, d_feat_c, d_feat_d, C_x, T_x);
+                hift_add_scale_inplace_f4_kernel<<<(n4_x + 255) / 256, 256, 0, stream>>>(
+                    reinterpret_cast<float4*>(d_feat_a), reinterpret_cast<const float4*>(d_feat_b), 1.0f / 3.0f, n4_x);
+            }
+
+            size_t n4_final = ((size_t)T_x * C_x) >> 2;
+            hift_leaky_relu_f4_kernel<<<(n4_final + 255) / 256, 256, 0, stream>>>(
+                reinterpret_cast<float4*>(d_feat_a), 0.01f, n4_final);
+            int T_post = run_conv1d_tc<0>(conv_post, d_feat_a, d_feat_b, T_x, 1, 1, causal_pad_len(conv_post.K, 1), 0);
+
+            hift_post_idft16_tc_kernel<<<(T_post + 255) / 256, 256, 0, stream>>>(d_feat_b, d_feat_c, T_post);
+            int out_len_full_w = (T_post - 1) * c.hop_len;
+            hift_istft_ola_kernel<<<(out_len_full_w + 255) / 256, 256, 0, stream>>>(
+                d_feat_c, d_feat_a, T_post, out_len_full_w, c.audio_limit);
+            HIP_CHECK_KERNEL();
+
+            const size_t src_off = (size_t)(v0 - f_start) * c.scale_factor;
+            const size_t copy_n  = (size_t)(v1 - v0) * c.scale_factor;
+            HIP_CHECK(hipMemcpyAsync(pcm.data() + static_cast<size_t>(v0 - v0_start) * c.scale_factor,
+                                     d_feat_a + src_off,
+                                     copy_n * sizeof(float), hipMemcpyDeviceToHost, stream));
+            HIP_CHECK(hipStreamSynchronize(stream));
+        }
+        stream_guard.synced = true;
+        return pcm;
+    }
+
     // Full HiFT Synthesis: mel [T_in, 80] F32 -> PCM [T_pcm] F32!
     std::vector<float> synthesize_pcm(
             const float* mel_t80, int T_in, float speed,
             const float* rand_ini_9, const float* hift_noise,
             bool finalize = true, DebugOutputs* dbg = nullptr,
-            const float* override_excit = nullptr) {
+            const float* override_excit = nullptr,
+            std::atomic<bool>* cancel = nullptr,
+            int skip_mel = 0, size_t* out_start_sample = nullptr) {
+        if (out_start_sample) *out_start_sample = 0;
         const auto& c = model->cfg;
         if (T_in <= 0 || !std::isfinite(speed) || speed <= 0.0f)
             throw std::runtime_error("HiFT invalid T_in or speed");
         int T_mel = (speed != 1.0f) ? static_cast<int>(T_in / speed) : T_in;
-        if (T_in > max_mel || T_mel <= 0 || T_mel > max_mel)
+        if (T_mel <= 0)
+            throw std::runtime_error("HiFT T_in/T_mel out of range: T_in=" + std::to_string(T_in) + " T_mel=" + std::to_string(T_mel));
+        if ((T_in > max_mel || T_mel > max_mel || skip_mel > 0) && !dbg && !override_excit) {
+            return synthesize_pcm_chunked(mel_t80, T_in, T_mel, rand_ini_9, hift_noise, finalize, cancel, skip_mel, out_start_sample);
+        }
+        if (T_in > max_mel || T_mel > max_mel)
             throw std::runtime_error("HiFT T_in/T_mel out of range: T_in=" + std::to_string(T_in) + " T_mel=" + std::to_string(T_mel));
 
         int c0_pad = causal_pad_len(f0_cond[0].K, 1); // 3

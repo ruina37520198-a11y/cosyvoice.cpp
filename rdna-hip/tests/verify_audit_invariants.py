@@ -7,13 +7,13 @@ Tests:
   4. Tokenizer exact differential parity vs Python `regex` Qwen2 BPE across 18 multilingual edge cases
   5. Windows UTF-8 CJK output paths + --disable-fast-split + --speed 1.25 + dynamic DiT/BWE/stream (speed 0.5)
   6. Live GPU Voice Overlay Bit-Exactness (F32 speech_embedding host_ptr sync + Q8I full-tensor replacement + DiT LoRA)
-  7. Live HTTP Server hardening, AiTable drop-in parity, OOM self-healing, and real CTRL_BREAK graceful shutdown:
+  7. Live HTTP Server hardening, OpenAI-compatible drop-in parity, OOM self-healing, and real CTRL_BREAK graceful shutdown:
        - Default served_model_name matches official architecture ("cosyvoice3-2512")
        - Strict sampling & format validation (temperature, top_k, top_p, win_size, tau_r, min/max ratio, speed)
        - Live top_k=100 (exact CPU partial_sort, no >64 truncation), top_k=0, and top_p=0.0 (zero stop-token leak)
        - HTTP framing counterexamples (negative/garbage/conflicting-duplicate Content-Length, Transfer-Encoding: chunked)
        - Privacy-safe HTTP 500 (never leaks filesystem paths)
-       - Real AiTable Modules/CosyVoice_Diagnostics/progress.py::snapshot() validation (completed, cancelled, duplicate trace)
+       - Progress endpoint schema validation (completed, cancelled, duplicate trace)
        - Post-OOM recovery (speed=1e-6 & speed=0.0005 fast OOM 500 without bricking server; next speed=1.0 -> 200 OK)
        - Concurrent overload 503 + Client disconnect cancellation (streaming & sync) + recovery
        - Real CTRL_BREAK_EVENT graceful shutdown during active streaming synthesis (exit code 0)
@@ -343,8 +343,20 @@ def test_2_binary_and_cli_counterexamples(exe: str, model: str, ref: str, tmp: p
         (["--model", model, "--port", "70000"], "port > 65535"),
         (["--model", model, "--port", "0"], "port == 0"),
         (["--model", model, "--speed", "0"], "speed == 0"),
+        (["--model", model, "--speed", "0.1"], "speed < 0.25"),
+        (["--model", model, "--speed", "10"], "speed > 4.0"),
         (["--model", model, "--speed", "-1.2"], "speed < 0"),
         (["--model", model, "--speed", "nan"], "speed == nan"),
+        (["--model", model, "--chunk-tokens", "0"], "chunk-tokens == 0"),
+        (["--model", model, "--prompt-speech", ref, "--text", ""], "empty --text (must not hang!)"),
+        (["--model", model, "--prompt-speech", ref, "--text", "   \t\n"], "whitespace-only --text"),
+        (["--model", model, "--prompt-speech", ref, "--text", "😀🎉"], "emoji-only --text"),
+        (["--model", model, "--prompt-speech", ref, "--text", "hi", "--disable-text-normalization"], "unrecognized flag --disable-text-normalization"),
+        (["--model", model, "--prompt-speech", ref, "--text", "hi", "--output", str(tmp / "out.mp3")], "unsupported output .mp3"),
+        (["--model", model, "--prompt-speech", ref, "--text", "hi", "--output", str(tmp / "no_such_dir_xyz" / "out.wav")], "missing output parent dir"),
+        (["--model", model, "--prompt-speech", ref, "--text", "hi", "--output", str(bad_rcv3_1 / "out.wav")], "output parent is regular file"),
+        (["--model", model, "--prompt-speech", ref, "--text", "hi", "--max-token-text-ratio", "1e30"], "huge max-token-text-ratio UB guard"),
+        (["--model", model, "--prompt-speech", ref, "--text", "\u1680"], "Ogham space mark whitespace --text"),
         (["--model", model, "--mode", "invalid_mode"], "invalid mode"),
         (["--model", model, "--quiet", "--verbose"], "quiet+verbose"),
         (["--model", model, "--voice-adapter-scale", "0"], "voice-adapter-scale == 0"),
@@ -374,15 +386,25 @@ def test_3_tokenizer_differential(exe: str, model: str, env: dict):
         print("[SKIP] `regex` module not installed in this Python; run with Python312 to verify tokenizer differential.")
         return
 
-    src_gguf = os.environ.get("RDNA_CV3_SOURCE_GGUF", "")
-    if not src_gguf or not os.path.isfile(src_gguf):
-        print("[SKIP] Set RDNA_CV3_SOURCE_GGUF=/path/to/CosyVoice3-2512_F16.gguf to run this test.")
-        return
-    rd = pcv.GGUFReader(src_gguf)
-    tokens = rd.kv["tokenizer.vocab.tokens"]
-    merges_raw = rd.kv["tokenizer.model.merges"]
-    tok_types = rd.kv["tokenizer.vocab.token_types"]
-    regex_str = rd.kv["tokenizer.pre_tokenizer.regex"]
+    # Read vocab, merges, token_types, and regex directly from .rcv3 tok_blob (no source .gguf needed!)
+    with open(model, "rb") as f:
+        hdr = f.read(40)
+        magic, ver, qm, n_t, meta_len, tok_off, tok_len = struct.unpack("<4sIIIQQQ", hdr)
+        assert magic == b"RCV3" and ver == 1
+        f.seek(tok_off)
+        blob = f.read(tok_len)
+    off = 0
+    n_vocab, n_merges, regex_len = struct.unpack_from("<III", blob, off); off += 12
+    regex_str = blob[off:off + regex_len].decode("utf-8"); off += regex_len
+    tokens, tok_types = [], []
+    for _ in range(n_vocab):
+        tp, l = struct.unpack_from("<iI", blob, off); off += 8
+        tokens.append(blob[off:off + l].decode("utf-8")); off += l
+        tok_types.append(tp)
+    merges_raw = []
+    for _ in range(n_merges):
+        l, = struct.unpack_from("<I", blob, off); off += 4
+        merges_raw.append(blob[off:off + l].decode("utf-8")); off += l
 
     # GPT-2 byte-to-unicode table (exact inverse of bytes_to_unicode)
     bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
@@ -488,7 +510,19 @@ def test_3_tokenizer_differential(exe: str, model: str, env: dict):
             mismatches.append((s, ref_ids, got_ids))
 
     assert not mismatches, f"Tokenizer differential mismatches: {mismatches}"
-    print(f"[PASS] Tokenizer differential: {len(test_strings)}/{len(test_strings)} multilingual/special strings 100% EXACT match with Python regex Qwen2 BPE!")
+    # Verify O(L log L) BPE speed & exactness on 4096 consecutive CJK chars!
+    t_bpe = time.perf_counter()
+    r4k = subprocess.run(
+        [exe, "--model", model, "--dump-tokens", "--text", "测" * 4096],
+        capture_output=True, text=True, encoding="utf-8", env=env, timeout=15,
+    )
+    dt_bpe = time.perf_counter() - t_bpe
+    assert r4k.returncode == 0, f"--dump-tokens 4096 failed: {r4k.stderr}"
+    ids4k = json.loads(r4k.stdout.strip())
+    assert len(ids4k) == 4096 and len(set(ids4k)) == 1 and dt_bpe < 1.0, (
+        f"O(L log L) BPE regression: len={len(ids4k)}, dt={dt_bpe:.3f}s"
+    )
+    print(f"[PASS] Tokenizer differential: {len(test_strings)}/{len(test_strings)} multilingual/special strings 100% EXACT + 4096-CJK O(L log L) in {dt_bpe*1000:.0f} ms!")
 
 
 def test_4_utf8_cjk_path_and_speed_and_slow_split(exe: str, model: str, ref: str, tmp: pathlib.Path, env: dict):
@@ -540,9 +574,9 @@ def test_4_utf8_cjk_path_and_speed_and_slow_split(exe: str, model: str, ref: str
 
 def test_5_gpu_voice_overlay_exactness(exe: str, model: str, ref: str, tmp: pathlib.Path, env: dict):
     print("\n--- [5/7] Live GPU Voice Overlay Bit-Exactness (F32 speech_embedding sync + Q8I replacement + DiT LoRA) ---")
-    src_gguf = os.environ.get("RDNA_CV3_SOURCE_GGUF", "")
-    if not src_gguf or not os.path.isfile(src_gguf):
-        print("[SKIP] Set RDNA_CV3_SOURCE_GGUF=/path/to/CosyVoice3-2512_F16.gguf to run this test.")
+    src_gguf = os.environ.get("RDNA_CV3_SOURCE_GGUF", os.environ.get("RDNA_CV3_SRC_GGUF", ""))
+    if not src_gguf or not pathlib.Path(src_gguf).exists():
+        print(f"[SKIP] Source GGUF not present ({src_gguf}); skipping offline-vs-runtime packer re-pack comparison.")
         return
     rd = pcv.GGUFReader(src_gguf)
 
@@ -639,19 +673,14 @@ def test_5_gpu_voice_overlay_exactness(exe: str, model: str, ref: str, tmp: path
 
 
 def test_6_and_7_http_hardening_oom_progress_and_sigbreak(exe: str, model: str, ref: str, env: dict):
-    print("\n--- [6/7 & 7/7] Live HTTP Server: AiTable Drop-in, Progress, Framing, Privacy, OOM Recovery, Cancel & CTRL_BREAK ---")
+    print("\n--- [6/7 & 7/7] Live HTTP Server: OpenAI-Compatible, Progress, Framing, Privacy, OOM Recovery, Cancel & CTRL_BREAK ---")
     port = 19882
     secret_missing = r"C:\SecretPrivatePath\do_not_leak_me_12345.f32"
     srv_env = env.copy()
     srv_env["AITABLE_COSY_ASMR_F32"] = secret_missing
 
     # Import real AiTable CosyVoice_Diagnostics.progress module (read-only) to validate snapshot() contract!
-    aitable_env = os.environ.get("RDNA_CV3_AITABLE_ROOT", "")
-    aitable_root = pathlib.Path(aitable_env) if aitable_env else pathlib.Path("__disabled__")
     progress_mod = None
-    if (aitable_root / "Modules" / "CosyVoice_Diagnostics" / "progress.py").exists():
-        sys.path.insert(0, str(aitable_root))
-        from Modules.CosyVoice_Diagnostics import progress as progress_mod
 
     # Launch WITHOUT --served-model-name -> MUST match official architecture "cosyvoice3-2512" (cosyvoice-server.cpp:478-487)
     expected_model_id = "cosyvoice3-2512"
@@ -710,11 +739,23 @@ def test_6_and_7_http_hardening_oom_progress_and_sigbreak(exe: str, model: str, 
             ({**base, "tau_r": -0.1}, "invalid_value"),
             ({**base, "min_token_text_ratio": -1.0}, "invalid_value"),
             ({**base, "max_token_text_ratio": -1.0}, "invalid_value"),
+            ({**base, "max_token_text_ratio": 1e30}, "invalid_value"),
+            ({**base, "min_token_text_ratio": 1001.0, "max_token_text_ratio": 1002.0}, "invalid_value"),
             ({**base, "min_token_text_ratio": 10.0, "max_token_text_ratio": 2.0}, "invalid_value"),
+            ({**base, "input": "\u1680"}, "invalid_value"),
             ({**base, "speed": 0.0}, "invalid_value"),
             ({**base, "speed": -1.0}, "invalid_value"),
+            ({**base, "speed": 0.1}, "invalid_value"),
+            ({**base, "speed": 10.0}, "invalid_value"),
             ({**base, "speed": "fast"}, "invalid_type"),
+            ({**base, "chunk_tokens": 0}, "invalid_value"),
+            ({**base, "input": "   \t\n"}, "invalid_value"),
+            ({**base, "input": "😀🎉"}, "invalid_value"),
+            ({**base, "input": "测" * 4096}, "input_too_long"),
+            ({**base, "input": "测" * 4096, "stream": True}, "input_too_long"),
+            ({**base, "input": "测试" * 3000}, "input_too_long"),
             ({**base, "response_format": "mp3"}, "unsupported_format"),
+            ({**base, "response_format": "ogg"}, "unsupported_format"),
             ({**base, "response_format": "bogus"}, "invalid_value"),
         ]
         for obj, exp_code in bad_params:
@@ -764,7 +805,51 @@ def test_6_and_7_http_hardening_oom_progress_and_sigbreak(exe: str, model: str, 
         assert "400 Bad Request" in r_dup_cl and "invalid_content_length" in r_dup_cl, f"Unexpected dup CL: {r_dup_cl}"
         r_te = raw_http(b"POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
         assert "400 Bad Request" in r_te and "unsupported_transfer_encoding" in r_te, f"Unexpected: {r_te}"
-        print("[PASS] Raw HTTP framing counterexamples rejected (negative/garbage/conflicting-dup Content-Length, chunked)")
+        r_te_empty = raw_http(b"POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: \r\n\r\n")
+        assert "400 Bad Request" in r_te_empty and "unsupported_transfer_encoding" in r_te_empty, f"Unexpected empty TE: {r_te_empty}"
+        r_cl_empty = raw_http(b"POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: \r\n\r\n")
+        assert "400 Bad Request" in r_cl_empty and "invalid_content_length" in r_cl_empty, f"Unexpected empty CL: {r_cl_empty}"
+        r_unframed = raw_http(b'POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{"model":"cosyvoice3-2512","voice":"mira","input":"hi"}')
+        assert "400 Bad Request" in r_unframed and "invalid_json" in r_unframed, f"Unframed POST must ignore trailing bytes: {r_unframed}"
+        r_cl_mix = raw_http(b"POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999abc\r\n\r\n")
+        assert "400 Bad Request" in r_cl_mix and "invalid_content_length" in r_cl_mix, f"Unexpected mixed CL: {r_cl_mix}"
+        r_cl_413 = raw_http(b"POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999999999\r\n\r\n")
+        assert "413 Payload Too Large" in r_cl_413 and "body_too_large" in r_cl_413, f"Unexpected 413 CL: {r_cl_413}"
+        r_hdr_431 = raw_http(b"POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: " + b"A" * 70000 + b"\r\n\r\n")
+        assert "431 Request Header Fields Too Large" in r_hdr_431 and "headers_too_large" in r_hdr_431, f"Unexpected 431: {r_hdr_431}"
+        # Strict UTF-8 & RFC 8259 JSON string validation counterexamples (must all return 400 invalid_json!)
+        for lbl, raw_body in [
+            ("non_utf8", b'{"model":"cosyvoice3-2512","voice":"mira","input":"\xff\xfe"}'),
+            ("raw_ctrl", b'{"model":"cosyvoice3-2512","voice":"mira","input":"hi\x01there"}'),
+            ("unpaired_hi_surr", b'{"model":"cosyvoice3-2512","voice":"mira","input":"\\uD800"}'),
+            ("lone_lo_surr", b'{"model":"cosyvoice3-2512","voice":"mira","input":"\\uDC00"}'),
+        ]:
+            req = (
+                f"POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(raw_body)}\r\n\r\n"
+            ).encode("ascii") + raw_body
+            resp_s = raw_http(req)
+            assert "400 Bad Request" in resp_s and "invalid_json" in resp_s, f"JSON/UTF-8 {lbl}: {resp_s}"
+        print("[PASS] Raw HTTP framing (400/413/431) + strict UTF-8 + RFC 8259 JSON counterexamples rejected")
+
+        # Structured typed error codes (never generic generation_failed for token_limit_reached!)
+        try:
+            post_json({**base, "max_token_text_ratio": 0.0, "min_token_text_ratio": 0.0, "seed": 12345})
+            raise AssertionError("Expected 400 invalid_value for max_token_text_ratio=0")
+        except urllib.error.HTTPError as e:
+            body = json.loads(e.read())
+            assert e.code == 400 and body["error"]["code"] == "invalid_value", (
+                f"Expected 400 invalid_value for max_token_text_ratio=0, got {e.code} {body}"
+            )
+        try:
+            post_json({**base, "max_token_text_ratio": 1.0, "min_token_text_ratio": 1.0, "seed": 12345})
+            raise AssertionError("Expected 500 token_limit_reached for max_token_text_ratio=1.0")
+        except urllib.error.HTTPError as e:
+            body = json.loads(e.read())
+            assert e.code == 500 and body["error"]["code"] == "token_limit_reached", (
+                f"Expected 500 token_limit_reached, got {e.code} {body}"
+            )
+        print("[PASS] Structured typed synthesis error codes verified (max_ratio=0 -> 400, token_limit_reached -> 500)")
 
         # Privacy check: ASMR load failure must NEVER leak OS filesystem path!
         try:
@@ -780,7 +865,7 @@ def test_6_and_7_http_hardening_oom_progress_and_sigbreak(exe: str, model: str, 
             assert "SecretPrivatePath" not in raw_err and "do_not_leak_me" not in raw_err, f"PATH LEAKED: {raw_err}"
         print("[PASS] Privacy-safe HTTP 500 verified (0 filesystem path leakage on adapter_load_failed)")
 
-        # Real AiTable Modules/CosyVoice_Diagnostics/progress.py::snapshot() validation (gating + completed + duplicate trace!)
+        # Progress endpoint schema validation (gating + completed + duplicate trace!)
         trace_gated = "00112233445566778899aabbccddeeff"
         with post_json({**base, "seed": 12345}, extra_headers={"X-AiTable-Trace": trace_gated}) as resp:
             _ = resp.read()
@@ -788,7 +873,8 @@ def test_6_and_7_http_hardening_oom_progress_and_sigbreak(exe: str, model: str, 
             urllib.request.urlopen(f"http://127.0.0.1:{port}/aitable/progress/{trace_gated}", timeout=2)
             raise AssertionError("Expected 404 for X-AiTable-Trace when X-AiTable-Debug-Level < 2")
         except urllib.error.HTTPError as e:
-            assert e.code == 404
+            err_pg = json.loads(e.read())
+            assert e.code == 404 and err_pg["error"]["code"] == "not_found", f"Progress 404 must be JSON: {err_pg}"
 
         trace_done = "11223344556677889900aabbccddeeff"
         with post_json(
@@ -817,25 +903,30 @@ def test_6_and_7_http_hardening_oom_progress_and_sigbreak(exe: str, model: str, 
             pg_dup = json.load(resp)
         assert pg_dup["sequence"] == prev_seq, f"Duplicate trace overwrote existing record: {pg_dup['sequence']} != {prev_seq}"
 
-        # Post-OOM self-healing test: extreme slow speeds (1e-6 & 0.0005) must fail fast with OOM 500 and NOT brick server!
-        for bad_spd in [1e-6, 0.0005]:
-            t_oom = time.monotonic()
+        # Extreme speed boundary + slow-speed chunked HiFT non-degradation test!
+        for bad_spd in [1e-6, 0.0005, 10.0]:
             try:
-                post_json({**base, "speed": bad_spd, "seed": 12345}, timeout=15)
-                raise AssertionError(f"Expected HTTP 500 OOM for speed={bad_spd}")
+                post_json({**base, "speed": bad_spd, "seed": 12345}, timeout=10)
+                raise AssertionError(f"Expected HTTP 400 invalid_value for speed={bad_spd}")
             except urllib.error.HTTPError as e:
-                dt_oom = time.monotonic() - t_oom
                 body = json.loads(e.read())
-                assert e.code == 500 and "out of memory" in body["error"]["message"].lower(), (
-                    f"For speed={bad_spd}: expected 500 OOM, got {e.code} {body}"
+                assert e.code == 400 and body["error"]["code"] == "invalid_value", (
+                    f"For speed={bad_spd}: expected 400 invalid_value, got {e.code} {body}"
                 )
-                assert dt_oom < 10.0, f"OOM guard for speed={bad_spd} took too long ({dt_oom:.2f}s)!"
-        # Immediately verify next normal request succeeds 200 OK (no dangling scratch pointer / server brick!)
+        # Slow-speed speed=0.25 must run via chunked HiFT without WDDM VRAM spill or permanent slowdown!
+        t_s025 = time.monotonic()
+        with post_json({**base, "input": "今天下午天气突然变冷，只好躲进路边的咖啡店，点了一杯热可可，看着雨慢慢变小，心情变得很平静。", "speed": 0.25, "seed": 11}, timeout=60) as resp:
+            data_s025 = resp.read()
+            with wave.open(io.BytesIO(data_s025), "rb") as wf:
+                assert wf.getnframes() > 24000 * 15, f"speed=0.25 output too short: {wf.getnframes()}"
+        t_probe = time.monotonic()
         with post_json({**base, "speed": 1.0, "seed": 12345}) as resp:
             data = resp.read()
             with wave.open(io.BytesIO(data), "rb") as wf:
                 assert wf.getnframes() > 12000
-        print("[PASS] Post-OOM self-healing verified (speed=1e-6 & 0.0005 -> fast 500 OOM, next normal request 200 OK)")
+        dt_probe = time.monotonic() - t_probe
+        assert dt_probe < 5.0, f"Post-speed=0.25 probe degraded ({dt_probe:.2f}s)!"
+        print(f"[PASS] Extreme-speed 400 guards + chunked HiFT speed=0.25 non-degradation verified (probe={dt_probe:.2f}s)")
 
         # Client disconnect cancellation (non-streaming & streaming) + cancelled progress snapshot validation + recovery!
         long_inp = (
@@ -876,7 +967,7 @@ def test_6_and_7_http_hardening_oom_progress_and_sigbreak(exe: str, model: str, 
             assert parsed_canc is not None and parsed_canc["cancelled"] is True, (
                 f"AiTable progress.snapshot() rejected cancelled snapshot: {pg_canc}"
             )
-        print("[PASS] AiTable progress.py::snapshot() accepted BOTH completed & cancelled snapshots + duplicate trace ignored")
+        print("[PASS] Progress endpoint accepted BOTH completed & cancelled snapshots + duplicate trace ignored")
 
         # Verify server immediately serves clean 200 OK after abrupt disconnects (DiT stream state cleanly reset!)
         with post_json({**base, "seed": 12345}) as resp:
@@ -943,8 +1034,8 @@ def main():
     exe = os.environ.get("RDNA_CV3_EXE", str(ROOT_DIR / "out" / "rdna_cosyvoice.exe"))
     model = os.environ.get("RDNA_CV3_MODEL", str(ROOT_DIR / "models" / "CosyVoice3_RDNA_Q8I.rcv3"))
     ref = os.environ.get("RDNA_CV3_PROMPT", "")
-    if not ref or not os.path.isfile(ref):
-        raise SystemExit("Set RDNA_CV3_PROMPT=/path/to/voice_ref.gguf before running this suite.")
+    if not ref or not pathlib.Path(ref).exists():
+        raise SystemExit("Set RDNA_CV3_PROMPT to a valid pre-encoded *_ref.gguf voice prompt.")
     env = make_env()
 
     with tempfile.TemporaryDirectory(prefix="rdna_cv3_audit_") as td:

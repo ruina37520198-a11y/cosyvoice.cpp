@@ -649,6 +649,8 @@ int main(int argc, char** argv) {
         SetConsoleOutputCP(CP_UTF8);
         SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 #endif
+        // Avoid ROCm default hipDeviceScheduleSpin (~90% 1-core CPU busy-wait during GPU sync)
+        (void)hipSetDeviceFlags(hipDeviceScheduleBlockingSync);
         std::string model_path, voice_adapter_path, asmr_lora_path, test_overlay_path, bwe_path;
         bool bwe_raw = false;
         float voice_adapter_scale = 1.0f;
@@ -662,6 +664,7 @@ int main(int argc, char** argv) {
         copts.stream = false; // CLI default is non-streaming (matches cosyvoice-cli.cpp)
         std::string output_path, gold_dir, ab_dir, report_json;
         bool api_mode = false, bench_mode = false, reg_mode = false, aligned_mode = false, dump_tokens_mode = false;
+        bool has_text_arg = false, has_output_arg = false;
         int max_llm_len = 4096;
         int req_diffusion_steps = 0;
 
@@ -709,7 +712,7 @@ int main(int argc, char** argv) {
             }
             else if (a == "--api-key") scfg.api_key = next();
             else if (a == "--served-model-name") scfg.served_model_name = next();
-            else if (a == "-t" || a == "--text") copts.text = next();
+            else if (a == "-t" || a == "--text") { copts.text = next(); has_text_arg = true; }
             else if (a == "-i" || a == "--instruction" || a == "--instructions") copts.instruction = next();
             else if (a == "--mode") {
                 copts.mode = next();
@@ -718,7 +721,8 @@ int main(int argc, char** argv) {
             }
             else if (a == "--speed") {
                 copts.speed = parse_strict_float(next(), "--speed");
-                if (copts.speed <= 0.0f) throw std::runtime_error("--speed must be finite and > 0");
+                if (copts.speed < 0.25f || copts.speed > 4.0f)
+                    throw std::runtime_error("--speed must be in [0.25, 4.0]");
             }
             else if (a == "--seed") {
                 uint32_t sd = parse_strict_u32(next(), "--seed");
@@ -727,9 +731,10 @@ int main(int argc, char** argv) {
             else if (a == "--stream") { copts.stream = true; scfg.default_stream = true; }
             else if (a == "--chunk-tokens") {
                 uint32_t ct = parse_strict_u32(next(), "--chunk-tokens");
-                if (ct > 0) { copts.chunk_tokens = ct; scfg.default_chunk_tokens = ct; }
+                if (ct < 1) throw std::runtime_error("--chunk-tokens must be >= 1");
+                copts.chunk_tokens = ct; scfg.default_chunk_tokens = ct;
             }
-            else if (a == "-o" || a == "--output") output_path = next();
+            else if (a == "-o" || a == "--output") { output_path = next(); has_output_arg = true; }
             else if (a == "--temperature") {
                 copts.temperature = parse_strict_float(next(), "--temperature");
                 if (copts.temperature <= 0.0f) throw std::runtime_error("--temperature must be > 0");
@@ -752,11 +757,13 @@ int main(int argc, char** argv) {
             }
             else if (a == "--min-token-text-ratio") {
                 copts.min_token_text_ratio = parse_strict_float(next(), "--min-token-text-ratio");
-                if (copts.min_token_text_ratio < 0.0f) throw std::runtime_error("--min-token-text-ratio must be >= 0");
+                if (copts.min_token_text_ratio < 0.0f || copts.min_token_text_ratio > 1000.0f)
+                    throw std::runtime_error("--min-token-text-ratio must be in [0, 1000]");
             }
             else if (a == "--max-token-text-ratio") {
                 copts.max_token_text_ratio = parse_strict_float(next(), "--max-token-text-ratio");
-                if (copts.max_token_text_ratio < 0.0f) throw std::runtime_error("--max-token-text-ratio must be >= 0");
+                if (copts.max_token_text_ratio <= 0.0f || copts.max_token_text_ratio > 1000.0f)
+                    throw std::runtime_error("--max-token-text-ratio must be in (0, 1000]");
             }
             else if (a == "--max-llm-len") {
                 max_llm_len = parse_strict_int(next(), "--max-llm-len");
@@ -768,7 +775,6 @@ int main(int argc, char** argv) {
             else if (a == "--disable-text-splitting") { copts.split_text = false; scfg.split_text = false; }
             else if (a == "--disable-fast-split") { copts.fast_split = false; scfg.fast_split = false; }
             else if (a == "--disable-fade-in") { copts.fade_in = false; scfg.fade_in = false; }
-            else if (a == "--disable-text-normalization") { /* no-op */ }
             else if (a == "-v" || a == "--verbose") scfg.verbose = true;
             else if (a == "-q" || a == "--quiet") scfg.quiet = true;
             else if (a == "--regression-suite") reg_mode = true;
@@ -803,6 +809,40 @@ int main(int argc, char** argv) {
         if (has_single_voice_arg && single_prompt_speech.empty())
             throw std::runtime_error("--voice requires --prompt-speech in single mapping mode");
         if (model_path.empty()) throw std::runtime_error("--model <file.rcv3> is required");
+        if (bwe_raw && bwe_path.empty() && !scfg.quiet)
+            std::fprintf(stderr, "[WARN] --bwe-raw has no effect without --bwe <model.rbwe>\n");
+
+        // Early CLI input & output pre-validation BEFORE expensive GPU model loading!
+        const bool is_cli_synth = !api_mode && !reg_mode && !bench_mode && !aligned_mode && !dump_tokens_mode &&
+                                  (has_text_arg || has_output_arg);
+        if (is_cli_synth) {
+            if (!cv3_is_valid_utf8(copts.text))
+                throw std::runtime_error("--text must be valid UTF-8");
+            std::string clean_cli = cv3_text::strip_emoji(copts.text);
+            if (clean_cli.empty() || cv3_is_all_whitespace_utf8(clean_cli))
+                throw std::runtime_error("--text must be non-empty");
+            std::string out_check = output_path.empty() ? "output.wav" : output_path;
+            std::filesystem::path op = cv3_path_from_utf8(out_check);
+            std::string ext_lo = cv3_http::to_lower_ascii(op.extension().string());
+            if (!ext_lo.empty() && ext_lo != ".wav" && ext_lo != ".pcm") {
+                throw std::runtime_error("Unsupported output audio format \"" + ext_lo + "\" (supported: .wav, .pcm)");
+            }
+            std::error_code ec;
+            auto st = std::filesystem::status(op, ec);
+            if (ec && ec != std::errc::no_such_file_or_directory) {
+                throw std::runtime_error("Cannot inspect output path: " + out_check);
+            }
+            if (!ec && std::filesystem::is_directory(st)) {
+                throw std::runtime_error("Output path is a directory: " + out_check);
+            }
+            auto parent = op.parent_path();
+            if (!parent.empty()) {
+                std::error_code pec;
+                if (!std::filesystem::is_directory(parent, pec) || pec) {
+                    throw std::runtime_error("Output parent directory does not exist: " + out_check);
+                }
+            }
+        }
 
         // Fast CPU-only tokenizer diagnostic mode (exact production Rcv3Tokenizer path, zero GPU init!)
         if (dump_tokens_mode) {
@@ -889,7 +929,7 @@ int main(int argc, char** argv) {
             return run_aligned_audition(eng, prompt, gold_dir, ab_dir);
         }
 
-        if (api_mode || (copts.text.empty() && !voice_prompts.empty())) {
+        if (api_mode || (!has_text_arg && !has_output_arg && !voice_prompts.empty())) {
             if (voice_prompts.empty())
                 throw std::runtime_error("Server mode requires at least one --voice-prompt or --prompt-speech");
             cv3_http::ServerContext sctx;
@@ -915,6 +955,10 @@ int main(int argc, char** argv) {
             return writer.write_chunk(pcm, n);
         }, &st);
 
+        if (writer.open_failed) {
+            std::fprintf(stderr, "[ERROR] Cannot open output file for writing: %s\n", out_p.c_str());
+            return 1;
+        }
         if (!ok || st.total_samples == 0) {
             std::fprintf(stderr, "[ERROR] Synthesis produced 0 samples (deferred WAV wrote 0 bytes).\n");
             return 1;

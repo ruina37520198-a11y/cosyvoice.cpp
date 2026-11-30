@@ -282,9 +282,9 @@ void llm_attn_prefill_kernel(
     out_ptr[lane + half_d] = o1 * inv_l;
 }
 
-// 5b. HIP-Graph-Safe Split-KV Single-Token Decode GQA Attention (4 warps/head, 14 CTAs = 56 waves!)
+// 5b. HIP-Graph-Safe Split-KV Single-Token Decode GQA Attention (8 warps/head, 14 CTAs = 112 waves!)
 //     Reads *d_pos directly on GPU! Exact L0..17 INSTRUCT mask enforced!
-__global__ __launch_bounds__(128, 8)
+__global__ __launch_bounds__(256, 4)
 void llm_attn_decode_kernel(
         const float* __restrict__ qkv,      // [1, 1152]
         const __half* __restrict__ k_cache, // [max_seq, n_kv, 64]
@@ -297,7 +297,7 @@ void llm_attn_decode_kernel(
         int inst_mask_begin, int inst_mask_end) {
     int qh = blockIdx.x;
     int tid = threadIdx.x;
-    int wid = tid >> 5;     // 0..3
+    int wid = tid >> 5;     // 0..7
     int lane = tid & 31;    // 0..31
     int half_d = head_dim >> 1;
     int kvh = qh / (n_heads / n_kv);
@@ -313,7 +313,7 @@ void llm_attn_decode_kernel(
     float o0 = 0.0f, o1 = 0.0f;
     bool apply_inst = (inst_mask_begin < inst_mask_end);
 
-    for (int kp = wid; kp < seq_len; kp += 4) {
+    for (int kp = wid; kp < seq_len; kp += 8) {
         if (apply_inst && kp >= inst_mask_begin && kp < inst_mask_end) continue;
         size_t kv_off = ((size_t)kp * n_kv + kvh) * head_dim;
         float k0 = __half2float(k_cache[kv_off + lane]);
@@ -332,20 +332,22 @@ void llm_attn_decode_kernel(
         o1 = __fmaf_rn(o1, alpha, p * v1);
     }
 
-    __shared__ float sm_m[4];
-    __shared__ float sm_l[4];
-    __shared__ float sm_o0[4][32];
-    __shared__ float sm_o1[4][32];
+    __shared__ float sm_m[8];
+    __shared__ float sm_l[8];
+    __shared__ float sm_o0[8][32];
+    __shared__ float sm_o1[8][32];
     if (lane == 0) { sm_m[wid] = m_run; sm_l[wid] = l_run; }
     sm_o0[wid][lane] = o0;
     sm_o1[wid][lane] = o1;
     __syncthreads();
 
     if (wid == 0) {
-        float m_tot = fmaxf(fmaxf(sm_m[0], sm_m[1]), fmaxf(sm_m[2], sm_m[3]));
+        float m_tot = sm_m[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) m_tot = fmaxf(m_tot, sm_m[w]);
         float l_tot = 0.0f, a0 = 0.0f, a1 = 0.0f;
 #pragma unroll
-        for (int w = 0; w < 4; ++w) {
+        for (int w = 0; w < 8; ++w) {
             float sc = (sm_l[w] > 0.0f) ? expf(sm_m[w] - m_tot) : 0.0f;
             l_tot += sm_l[w] * sc;
             a0 = __fmaf_rn(sm_o0[w][lane], sc, a0);
@@ -972,7 +974,7 @@ struct LlmEngine {
 
             int mb = (l < CV3_INST_MASK_MAX_LAYER) ? mb_cfg : 0;
             int me = (l < CV3_INST_MASK_MAX_LAYER) ? me_cfg : 0;
-            llm_attn_decode_kernel<<<c.llm_heads, 128, 0, stream>>>(
+            llm_attn_decode_kernel<<<c.llm_heads, 256, 0, stream>>>(
                 d_qkv, k_c, v_c, d_attn,
                 is_q8i ? d_x_i8 : nullptr, is_q8i ? d_x_sc : nullptr,
                 d_dec_pos, c.llm_heads, c.llm_kv_heads, c.llm_head_dim, mb, me);
@@ -1083,8 +1085,12 @@ struct LlmEngine {
         inst_query_start = 1 + static_cast<int>(prompt_text.size() + text_tokens.size());
 
         const size_t n_total = 1 + prompt_text.size() + text_tokens.size() + 1 + prompt_speech_tokens.size();
-        if ((int)n_total > max_prefill || (int)n_total >= max_seq)
-            throw std::runtime_error("Prefill sequence exceeds LLM capacity");
+        if ((int)n_total > max_prefill || (int)n_total >= max_seq) {
+            throw Cv3EngineError(
+                Cv3ErrorKind::ContextLengthExceeded, 400, "invalid_request_error", "input", "context_length_exceeded",
+                "Prefill sequence exceeds LLM capacity.",
+                "prefill=" + std::to_string(n_total) + " max_seq=" + std::to_string(max_seq));
+        }
 
         const float* h_speech_emb = reinterpret_cast<const float*>(model->get("llm.speech_embedding.weight").host_ptr);
         std::vector<float> h_in(n_total * c.llm_dim);
@@ -1141,7 +1147,12 @@ struct LlmEngine {
     // Run 1 decode step using HIP Graph (copies ONLY Top-K to pinned host RAM!)
     void decode_one_token(int token_id) {
         const auto& c = model->cfg;
-        if (cur_kv_len >= max_seq) throw std::runtime_error("LLM KV cache overflow");
+        if (cur_kv_len >= max_seq) {
+            throw Cv3EngineError(
+                Cv3ErrorKind::KvCacheLimitReached, 500, "server_error", nullptr, "token_limit_reached",
+                "TTS generation failed: speech token/KV limit reached before stop token.",
+                "kv_len=" + std::to_string(cur_kv_len) + " max_seq=" + std::to_string(max_seq));
+        }
         h_dec_pair_pinned[0] = cur_kv_len;
         h_dec_pair_pinned[1] = token_id;
         HIP_CHECK(hipMemcpyAsync(d_dec_pos, h_dec_pair_pinned, 2 * sizeof(int32_t), hipMemcpyHostToDevice, stream));
@@ -1271,12 +1282,22 @@ struct LlmEngine {
         res.step0_probs = h_probs;
 
         std::mt19937 rng(seed);
-        const int min_len = static_cast<int>(text_tokens.size() * c.min_token_text_ratio);
-        const int max_len = static_cast<int>(text_tokens.size() * c.max_token_text_ratio);
+        auto clamp_budget = [&](float ratio) -> int {
+            if (!std::isfinite(ratio) || ratio <= 0.0f) return 0;
+            double d = std::floor(static_cast<double>(text_tokens.size()) * static_cast<double>(ratio));
+            if (!std::isfinite(d) || d <= 0.0) return 0;
+            return (d >= static_cast<double>(max_seq)) ? max_seq : static_cast<int>(d);
+        };
+        const int min_len = clamp_budget(c.min_token_text_ratio);
+        const int max_len = clamp_budget(c.max_token_text_ratio);
         const int limit = (max_new_tokens > 0) ? std::min(max_new_tokens, max_len) : max_len;
         if (limit <= 0) {
-            if (max_new_tokens <= 0)
-                throw std::runtime_error("LLM generated token limit reached before stop token.");
+            if (max_new_tokens <= 0) {
+                throw Cv3EngineError(
+                    Cv3ErrorKind::TokenLimitReached, 500, "server_error", nullptr, "token_limit_reached",
+                    "TTS generation failed: speech token limit reached before stop token.",
+                    "accepted=0 max_len=" + std::to_string(max_len));
+            }
             return res;
         }
 
@@ -1289,7 +1310,10 @@ struct LlmEngine {
             }
             if (n >= max_len) {
                 cur_kv_len = 0;
-                throw std::runtime_error("LLM generated token limit reached before stop token.");
+                throw Cv3EngineError(
+                    Cv3ErrorKind::TokenLimitReached, 500, "server_error", nullptr, "token_limit_reached",
+                    "TTS generation failed: speech token limit reached before stop token.",
+                    "accepted=" + std::to_string(res.accepted_tokens.size()) + " max_len=" + std::to_string(max_len));
             }
             bool allow_stop = (n > min_len);
             int tok = sample_from_probs(allow_stop, res.accepted_tokens, rng);
@@ -1306,7 +1330,10 @@ struct LlmEngine {
             if (n + 1 >= limit) {
                 if (max_new_tokens <= 0) {
                     cur_kv_len = 0;
-                    throw std::runtime_error("LLM generated token limit reached before stop token.");
+                    throw Cv3EngineError(
+                        Cv3ErrorKind::TokenLimitReached, 500, "server_error", nullptr, "token_limit_reached",
+                        "TTS generation failed: speech token limit reached before stop token.",
+                        "accepted=" + std::to_string(res.accepted_tokens.size()) + " max_len=" + std::to_string(max_len));
                 }
                 break;
             }
@@ -1334,12 +1361,22 @@ struct LlmEngine {
         struct MaskResetGuard { LlmEngine* self; ~MaskResetGuard() { self->clear_mask(); } } guard{this};
 
         GenerateResult res;
-        const int min_len = static_cast<int>(text_tokens.size() * c.min_token_text_ratio);
-        const int max_len = static_cast<int>(text_tokens.size() * c.max_token_text_ratio);
+        auto clamp_budget = [&](float ratio) -> int {
+            if (!std::isfinite(ratio) || ratio <= 0.0f) return 0;
+            double d = std::floor(static_cast<double>(text_tokens.size()) * static_cast<double>(ratio));
+            if (!std::isfinite(d) || d <= 0.0) return 0;
+            return (d >= static_cast<double>(max_seq)) ? max_seq : static_cast<int>(d);
+        };
+        const int min_len = clamp_budget(c.min_token_text_ratio);
+        const int max_len = clamp_budget(c.max_token_text_ratio);
         const int limit = (max_new_tokens > 0) ? std::min(max_new_tokens, max_len) : max_len;
         if (limit <= 0) {
-            if (max_new_tokens <= 0)
-                throw std::runtime_error("LLM generated token limit reached before stop token.");
+            if (max_new_tokens <= 0) {
+                throw Cv3EngineError(
+                    Cv3ErrorKind::TokenLimitReached, 500, "server_error", nullptr, "token_limit_reached",
+                    "TTS generation failed: speech token limit reached before stop token.",
+                    "accepted=0 max_len=" + std::to_string(max_len));
+            }
             return res;
         }
         if (cancel && cancel->load(std::memory_order_acquire)) {
@@ -1415,11 +1452,20 @@ struct LlmEngine {
             }
             if (stopped != 0 || fetched >= init_st.max_len) {
                 res.stop_reached = (stopped == 2);
+                if (stopped == 3) {
+                    int kv_at_fail = cur_kv_len;
+                    cur_kv_len = 0;
+                    throw Cv3EngineError(
+                        Cv3ErrorKind::KvCacheLimitReached, 500, "server_error", nullptr, "token_limit_reached",
+                        "TTS generation failed: speech token/KV limit reached before stop token.",
+                        "kv_len=" + std::to_string(kv_at_fail) + " max_seq=" + std::to_string(max_seq));
+                }
                 if (max_new_tokens <= 0 && !res.stop_reached) {
                     cur_kv_len = 0;
-                    throw std::runtime_error(stopped == 3
-                        ? "LLM KV cache limit reached before stop token."
-                        : "LLM generated token limit reached before stop token.");
+                    throw Cv3EngineError(
+                        Cv3ErrorKind::TokenLimitReached, 500, "server_error", nullptr, "token_limit_reached",
+                        "TTS generation failed: speech token limit reached before stop token.",
+                        "accepted=" + std::to_string(res.accepted_tokens.size()) + " max_len=" + std::to_string(init_st.max_len));
                 }
                 if (on_batch && !on_batch(res.emitted_tokens, res.accepted_tokens.size(), true)) {
                     res.cancelled = true;

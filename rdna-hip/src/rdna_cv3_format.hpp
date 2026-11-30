@@ -12,9 +12,105 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+// ============================================================================
+// Strict UTF-8 & Whitespace Validators + Privacy-Safe Typed Engine Errors
+// ============================================================================
+inline bool cv3_is_valid_utf8(std::string_view s) {
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if (b0 <= 0x7Fu) {
+            ++i;
+        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1 >= n) return false;
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            if ((b1 & 0xC0u) != 0x80u) return false;
+            i += 2;
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2 >= n) return false;
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+            if (b0 == 0xE0u && b1 < 0xA0u) return false; // overlong
+            if (b0 == 0xEDu && b1 >= 0xA0u) return false; // UTF-16 surrogate U+D800..U+DFFF
+            i += 3;
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3 >= n) return false;
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+            if (b0 == 0xF0u && b1 < 0x90u) return false; // overlong
+            if (b0 == 0xF4u && b1 > 0x8Fu) return false; // > U+10FFFF
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool cv3_is_all_whitespace_utf8(std::string_view s) {
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if (b0 < 0x80u) {
+            if (b0 != ' ' && b0 != '\t' && b0 != '\n' && b0 != '\r' && b0 != '\v' && b0 != '\f')
+                return false;
+            ++i;
+            continue;
+        }
+        // Check common Unicode whitespace (U+00A0 NBSP, U+2000..U+200B, U+2028/2029, U+202F, U+205F, U+3000, U+FEFF)
+        if ((b0 & 0xE0u) == 0xC0u && i + 1 < n) {
+            uint32_t cp = ((b0 & 0x1Fu) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu);
+            if (cp == 0x00A0u || cp == 0x0085u) { i += 2; continue; }
+            return false;
+        }
+        if ((b0 & 0xF0u) == 0xE0u && i + 2 < n) {
+            uint32_t cp = ((b0 & 0x0Fu) << 12)
+                        | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6)
+                        | (static_cast<unsigned char>(s[i + 2]) & 0x3Fu);
+            if (cp == 0x1680u || (cp >= 0x2000u && cp <= 0x200Du) || cp == 0x2028u || cp == 0x2029u ||
+                cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u || cp == 0xFEFFu) {
+                i += 3;
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+    return true;
+}
+
+enum class Cv3ErrorKind {
+    EmptyInput,
+    InputTooLong,
+    ContextLengthExceeded,
+    KvCacheLimitReached,
+    TokenLimitReached,
+    GenerationFailed
+};
+
+// Privacy-safe typed synthesis error: public_msg & log_detail NEVER contain user text or OS paths!
+struct Cv3EngineError : public std::runtime_error {
+    Cv3ErrorKind kind;
+    int http_status;
+    const char* error_type;
+    const char* param;
+    const char* error_code;
+    std::string log_detail;
+
+    Cv3EngineError(Cv3ErrorKind k, int status, const char* etype, const char* prm,
+                   const char* code, const std::string& public_msg, std::string detail = {})
+        : std::runtime_error(public_msg),
+          kind(k), http_status(status), error_type(etype), param(prm), error_code(code),
+          log_detail(std::move(detail)) {}
+};
 
 #ifdef _WIN32
   #ifndef NOMINMAX

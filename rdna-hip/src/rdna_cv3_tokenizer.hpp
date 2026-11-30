@@ -295,27 +295,78 @@ struct Rcv3Tokenizer {
 
     void bpe_encode_word(std::string_view raw_word, std::vector<int>& out) const {
         if (raw_word.empty()) return;
-        std::vector<std::string> syms;
-        syms.reserve(raw_word.size());
-        for (unsigned char b : raw_word) syms.push_back(byte_to_utf8[b]);
-
-        while (syms.size() > 1) {
-            int best_rank = std::numeric_limits<int>::max();
-            size_t best_idx = std::string::npos;
-            for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                std::string key = syms[i] + " " + syms[i + 1];
-                auto it = bpe_ranks.find(key);
-                if (it != bpe_ranks.end() && it->second < best_rank) {
-                    best_rank = it->second;
-                    best_idx = i;
-                }
-            }
-            if (best_idx == std::string::npos) break;
-            syms[best_idx] += syms[best_idx + 1];
-            syms.erase(syms.begin() + static_cast<ptrdiff_t>(best_idx + 1));
-        }
-        for (const auto& sym : syms) {
+        const size_t n = raw_word.size();
+        if (n == 1) {
+            const auto& sym = byte_to_utf8[static_cast<unsigned char>(raw_word[0])];
             auto it = token_to_id.find(sym);
+            if (it != token_to_id.end()) out.push_back(it->second);
+            return;
+        }
+
+        // O(L log L) doubly-linked list + min-heap BPE with exact leftmost-tie-breaking parity!
+        std::vector<std::string> syms(n);
+        std::vector<int> prev_i(n), next_i(n);
+        std::vector<uint8_t> alive(n, 1);
+        for (size_t i = 0; i < n; ++i) {
+            syms[i] = byte_to_utf8[static_cast<unsigned char>(raw_word[i])];
+            prev_i[i] = static_cast<int>(i) - 1;
+            next_i[i] = (i + 1 < n) ? static_cast<int>(i + 1) : -1;
+        }
+
+        struct MergeCand {
+            int rank;
+            int left;
+            int right;
+            bool operator>(const MergeCand& o) const {
+                if (rank != o.rank) return rank > o.rank;
+                return left > o.left; // deterministic leftmost tie-break!
+            }
+        };
+        std::priority_queue<MergeCand, std::vector<MergeCand>, std::greater<MergeCand>> pq;
+        std::string key;
+        key.reserve(32);
+
+        auto try_push = [&](int l, int r) {
+            if (l < 0 || r < 0) return;
+            key.clear();
+            key.append(syms[l]);
+            key.push_back(' ');
+            key.append(syms[r]);
+            auto it = bpe_ranks.find(key);
+            if (it != bpe_ranks.end()) {
+                pq.push(MergeCand{it->second, l, r});
+            }
+        };
+
+        for (size_t i = 0; i + 1 < n; ++i) {
+            try_push(static_cast<int>(i), static_cast<int>(i + 1));
+        }
+
+        while (!pq.empty()) {
+            MergeCand c = pq.top();
+            pq.pop();
+            if (!alive[c.left] || !alive[c.right] || next_i[c.left] != c.right) continue;
+            // Re-verify exact current pair rank (a prior merge may have updated syms[c.left] or syms[c.right])
+            key.clear();
+            key.append(syms[c.left]);
+            key.push_back(' ');
+            key.append(syms[c.right]);
+            auto it = bpe_ranks.find(key);
+            if (it == bpe_ranks.end() || it->second != c.rank) continue;
+
+            syms[c.left].append(syms[c.right]);
+            alive[c.right] = 0;
+            int rr = next_i[c.right];
+            next_i[c.left] = rr;
+            if (rr >= 0) prev_i[rr] = c.left;
+
+            if (prev_i[c.left] >= 0) try_push(prev_i[c.left], c.left);
+            if (rr >= 0)             try_push(c.left, rr);
+        }
+
+        for (int cur = 0; cur >= 0; cur = next_i[cur]) {
+            if (!alive[cur]) continue;
+            auto it = token_to_id.find(syms[cur]);
             if (it != token_to_id.end()) out.push_back(it->second);
         }
     }

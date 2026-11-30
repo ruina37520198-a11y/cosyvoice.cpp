@@ -822,10 +822,21 @@ struct BweEngine {
         add_bias_2d_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(d_out, d_b, 513, T_c);
     }
 
+    void release_temp_wav() {
+        if (d_owned_wav) {
+            if (stream) (void)hipStreamSynchronize(stream);
+            (void)hipFree(d_owned_wav);
+            d_owned_wav = nullptr;
+            owned_wav_cap24 = 0;
+        }
+    }
+
     // Upsample 24kHz PCM [N24] -> 48kHz PCM [2 * N24] on GPU!
-    std::vector<float> process_24k_to_48k(const float* pcm24, size_t n24) {
+    std::vector<float> process_24k_to_48k(const float* pcm24, size_t n24, std::atomic<bool>* cancel = nullptr) {
         if (!loaded || n24 == 0) return {};
+        if (cancel && cancel->load(std::memory_order_acquire)) return {};
         if (n24 > 100000000ull) throw std::runtime_error("BWE input audio length exceeds limit");
+        struct TempWavGuard { BweEngine* self; ~TempWavGuard() { self->release_temp_wav(); } } temp_guard{this};
         const int N24 = static_cast<int>(n24);
         const int L48 = N24 * 2;
         const int T_total = L48 / 80 + 1;
@@ -835,11 +846,7 @@ struct BweEngine {
         float* p48_out = d_wav48_out;
         if (n24 > wav_cap_24) {
             if (n24 > owned_wav_cap24) {
-                if (d_owned_wav) {
-                    (void)hipFree(d_owned_wav);
-                    d_owned_wav = nullptr;
-                    owned_wav_cap24 = 0;
-                }
+                release_temp_wav();
                 size_t new_cap = (n24 + 65535ull) & ~65535ull;
                 HIP_CHECK(hipMalloc(&d_owned_wav, new_cap * 5 * sizeof(float)));
                 owned_wav_cap24 = new_cap;
@@ -855,6 +862,10 @@ struct BweEngine {
 
         // 2. Overlap-discard chunked AP-BWE (32-frame context > 27-frame RF -> 0 boundary error!)
         for (int v0 = 0; v0 < T_total; v0 += CHUNK_VALID) {
+            if (cancel && cancel->load(std::memory_order_acquire)) {
+                (void)hipStreamSynchronize(stream);
+                return {};
+            }
             int v1 = std::min(T_total, v0 + CHUNK_VALID);
             int f_start = std::max(0, v0 - PAD_CTX);
             int f_end   = std::min(T_total, v1 + PAD_CTX);

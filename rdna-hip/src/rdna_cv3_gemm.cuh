@@ -92,6 +92,119 @@ void gemv_q8i_g64_kernel(
 }
 
 // 2b. Native FP16 GEMV (Audio-Lossless, 128-bit uint4 = 8 halfs/load, 100% FP32 FMA accumulation!)
+//     Multi-row-per-warp shares x[k] across 4 rows in registers (4x less x bandwidth + 4x memory ILP, 0-ULP exact!)
+__device__ __forceinline__ float cv3_f16_mac8(uint4 wv, float4 xa, float4 xb, float a) {
+    const __half2* h2 = reinterpret_cast<const __half2*>(&wv);
+    float2 f0 = __half22float2(h2[0]);
+    float2 f1 = __half22float2(h2[1]);
+    float2 f2 = __half22float2(h2[2]);
+    float2 f3 = __half22float2(h2[3]);
+    a = __fmaf_rn(xa.x, f0.x, __fmaf_rn(xa.y, f0.y, __fmaf_rn(xa.z, f1.x, __fmaf_rn(xa.w, f1.y, a))));
+    a = __fmaf_rn(xb.x, f2.x, __fmaf_rn(xb.y, f2.y, __fmaf_rn(xb.z, f3.x, __fmaf_rn(xb.w, f3.y, a))));
+    return a;
+}
+
+template <int WARPS_PER_CTA, bool ADD_RESIDUAL>
+__global__ __launch_bounds__(32 * WARPS_PER_CTA, 4)
+void gemv_f16_f32acc_r4_kernel(
+        const __half* __restrict__ W,
+        const float* __restrict__ x,
+        const float* __restrict__ bias,
+        float* __restrict__ dst,
+        int M, int K) {
+    int r0 = (blockIdx.x * WARPS_PER_CTA + threadIdx.y) * 4;
+    int lane = threadIdx.x;
+    if (r0 >= M) return;
+
+    const int k8 = K >> 3;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const uint4* w0 = reinterpret_cast<const uint4*>(W + (size_t)(r0 + 0) * K);
+    const uint4* w1 = reinterpret_cast<const uint4*>(W + (size_t)(r0 + 1) * K);
+    const uint4* w2 = reinterpret_cast<const uint4*>(W + (size_t)(r0 + 2) * K);
+    const uint4* w3 = reinterpret_cast<const uint4*>(W + (size_t)(r0 + 3) * K);
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int i = lane; i < k8; i += 32) {
+        float4 xa = x4[2 * i + 0];
+        float4 xb = x4[2 * i + 1];
+        uint4 v0 = w0[i], v1 = w1[i], v2 = w2[i], v3 = w3[i];
+        acc0 = cv3_f16_mac8(v0, xa, xb, acc0);
+        acc1 = cv3_f16_mac8(v1, xa, xb, acc1);
+        acc2 = cv3_f16_mac8(v2, xa, xb, acc2);
+        acc3 = cv3_f16_mac8(v3, xa, xb, acc3);
+    }
+
+    acc0 = warp_reduce_sum32(acc0);
+    acc1 = warp_reduce_sum32(acc1);
+    acc2 = warp_reduce_sum32(acc2);
+    acc3 = warp_reduce_sum32(acc3);
+    if (lane == 0) {
+        if (bias) { acc0 += bias[r0 + 0]; acc1 += bias[r0 + 1]; acc2 += bias[r0 + 2]; acc3 += bias[r0 + 3]; }
+        if constexpr (ADD_RESIDUAL) {
+            dst[r0 + 0] += acc0; dst[r0 + 1] += acc1; dst[r0 + 2] += acc2; dst[r0 + 3] += acc3;
+        } else {
+            dst[r0 + 0] = acc0; dst[r0 + 1] = acc1; dst[r0 + 2] = acc2; dst[r0 + 3] = acc3;
+        }
+    }
+}
+
+// 2b-ii. K-Split 4-Row FP16 GEMV for wide-K low-M projections (e.g. down_proj 896x4864):
+//        4 K-warps per 4-row block = 896 waves across 56 CUs + 4x x-reuse + 4x memory ILP!
+template <int K_WARPS, bool ADD_RESIDUAL>
+__global__ __launch_bounds__(32 * K_WARPS, 4)
+void gemv_f16_f32acc_r4_ksplit_kernel(
+        const __half* __restrict__ W,
+        const float* __restrict__ x,
+        const float* __restrict__ bias,
+        float* __restrict__ dst,
+        int M, int K) {
+    int r0 = blockIdx.x * 4;
+    int w  = threadIdx.y;
+    int lane = threadIdx.x;
+    if (r0 >= M) return;
+
+    const int k8 = K >> 3;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const uint4* w0 = reinterpret_cast<const uint4*>(W + (size_t)(r0 + 0) * K);
+    const uint4* w1 = reinterpret_cast<const uint4*>(W + (size_t)(r0 + 1) * K);
+    const uint4* w2 = reinterpret_cast<const uint4*>(W + (size_t)(r0 + 2) * K);
+    const uint4* w3 = reinterpret_cast<const uint4*>(W + (size_t)(r0 + 3) * K);
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int i = w * 32 + lane; i < k8; i += K_WARPS * 32) {
+        float4 xa = x4[2 * i + 0];
+        float4 xb = x4[2 * i + 1];
+        uint4 v0 = w0[i], v1 = w1[i], v2 = w2[i], v3 = w3[i];
+        acc0 = cv3_f16_mac8(v0, xa, xb, acc0);
+        acc1 = cv3_f16_mac8(v1, xa, xb, acc1);
+        acc2 = cv3_f16_mac8(v2, xa, xb, acc2);
+        acc3 = cv3_f16_mac8(v3, xa, xb, acc3);
+    }
+
+    acc0 = warp_reduce_sum32(acc0);
+    acc1 = warp_reduce_sum32(acc1);
+    acc2 = warp_reduce_sum32(acc2);
+    acc3 = warp_reduce_sum32(acc3);
+
+    __shared__ float red[K_WARPS][4];
+    if (lane == 0) {
+        red[w][0] = acc0;
+        red[w][1] = acc1;
+        red[w][2] = acc2;
+        red[w][3] = acc3;
+    }
+    __syncthreads();
+    if (w == 0 && lane < 4) {
+        float tot = 0.0f;
+#pragma unroll
+        for (int k = 0; k < K_WARPS; ++k) tot += red[k][lane];
+        int r = r0 + lane;
+        if (bias) tot += bias[r];
+        if constexpr (ADD_RESIDUAL) dst[r] += tot;
+        else dst[r] = tot;
+    }
+}
+
 template <int ROWS_PER_CTA, bool ADD_RESIDUAL>
 __global__ __launch_bounds__(32 * ROWS_PER_CTA, 4)
 void gemv_f16_f32acc_kernel(
@@ -135,7 +248,65 @@ void gemv_f16_f32acc_kernel(
     }
 }
 
-// 2c. Native FP32 GEMV (llm_decoder [6761, 896] -> logits [6761], 100% FP32!)
+// 2c. Native FP32 GEMV (llm_decoder [6761, 896] -> logits [6761], 100% FP32, 4-row x-reuse!)
+template <int WARPS_PER_CTA, bool ADD_RESIDUAL>
+__global__ __launch_bounds__(32 * WARPS_PER_CTA, 4)
+void gemv_f32_r4_kernel(
+        const float* __restrict__ W,
+        const float* __restrict__ x,
+        const float* __restrict__ bias,
+        float* __restrict__ dst,
+        int M, int K) {
+    int r0 = (blockIdx.x * WARPS_PER_CTA + threadIdx.y) * 4;
+    int lane = threadIdx.x;
+    if (r0 >= M) return;
+
+    const int k4 = K >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    if (r0 + 3 < M) {
+        const float4* w0 = reinterpret_cast<const float4*>(W + (size_t)(r0 + 0) * K);
+        const float4* w1 = reinterpret_cast<const float4*>(W + (size_t)(r0 + 1) * K);
+        const float4* w2 = reinterpret_cast<const float4*>(W + (size_t)(r0 + 2) * K);
+        const float4* w3 = reinterpret_cast<const float4*>(W + (size_t)(r0 + 3) * K);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int i = lane; i < k4; i += 32) {
+            float4 xv = x4[i];
+            float4 v0 = w0[i], v1 = w1[i], v2 = w2[i], v3 = w3[i];
+            a0 = __fmaf_rn(v0.x, xv.x, __fmaf_rn(v0.y, xv.y, __fmaf_rn(v0.z, xv.z, __fmaf_rn(v0.w, xv.w, a0))));
+            a1 = __fmaf_rn(v1.x, xv.x, __fmaf_rn(v1.y, xv.y, __fmaf_rn(v1.z, xv.z, __fmaf_rn(v1.w, xv.w, a1))));
+            a2 = __fmaf_rn(v2.x, xv.x, __fmaf_rn(v2.y, xv.y, __fmaf_rn(v2.z, xv.z, __fmaf_rn(v2.w, xv.w, a2))));
+            a3 = __fmaf_rn(v3.x, xv.x, __fmaf_rn(v3.y, xv.y, __fmaf_rn(v3.z, xv.z, __fmaf_rn(v3.w, xv.w, a3))));
+        }
+        a0 = warp_reduce_sum32(a0);
+        a1 = warp_reduce_sum32(a1);
+        a2 = warp_reduce_sum32(a2);
+        a3 = warp_reduce_sum32(a3);
+        if (lane == 0) {
+            if (bias) { a0 += bias[r0 + 0]; a1 += bias[r0 + 1]; a2 += bias[r0 + 2]; a3 += bias[r0 + 3]; }
+            if constexpr (ADD_RESIDUAL) {
+                dst[r0 + 0] += a0; dst[r0 + 1] += a1; dst[r0 + 2] += a2; dst[r0 + 3] += a3;
+            } else {
+                dst[r0 + 0] = a0; dst[r0 + 1] = a1; dst[r0 + 2] = a2; dst[r0 + 3] = a3;
+            }
+        }
+    } else {
+        for (int r = r0; r < M; ++r) {
+            const float4* wr = reinterpret_cast<const float4*>(W + (size_t)r * K);
+            float acc = 0.0f;
+            for (int i = lane; i < k4; i += 32) {
+                float4 wv = wr[i], xv = x4[i];
+                acc = __fmaf_rn(wv.x, xv.x, __fmaf_rn(wv.y, xv.y, __fmaf_rn(wv.z, xv.z, __fmaf_rn(wv.w, xv.w, acc))));
+            }
+            acc = warp_reduce_sum32(acc);
+            if (lane == 0) {
+                if (bias) acc += bias[r];
+                if constexpr (ADD_RESIDUAL) dst[r] += acc;
+                else dst[r] = acc;
+            }
+        }
+    }
+}
+
 template <int ROWS_PER_CTA, bool ADD_RESIDUAL>
 __global__ __launch_bounds__(32 * ROWS_PER_CTA, 4)
 void gemv_f32_kernel(
@@ -377,6 +548,36 @@ inline void cv3_linear_f16_batched(
         float* d_Y_nm, int M, int N, int K, bool add_residual, hipStream_t stream,
         bool x_already_f16 = false) {
     if (N == 1) {
+        if ((M & 3) == 0 && (K & 7) == 0) {
+            if (M <= 1152 && K >= 2048) {
+                // Wide-K low-M (e.g. down_proj 896x4864): 4 K-warps x 4 rows/CTA -> 896 waves + 4x x-reuse!
+                constexpr int KW = 4;
+                dim3 bl(32, KW), gr(M >> 2);
+                if (add_residual)
+                    gemv_f16_f32acc_r4_ksplit_kernel<KW, true><<<gr, bl, 0, stream>>>(d_W_mk, d_X_nk, d_bias, d_Y_nm, M, K);
+                else
+                    gemv_f16_f32acc_r4_ksplit_kernel<KW, false><<<gr, bl, 0, stream>>>(d_W_mk, d_X_nk, d_bias, d_Y_nm, M, K);
+                return;
+            }
+            if (M >= 2048) {
+                // Tall-M (e.g. gate_up 9728x896): 4 rows/warp, 4 warps/CTA -> 2432 waves + 4x x-reuse + 0-ULP exact!
+                constexpr int WPC = 4;
+                dim3 bl(32, WPC), gr(((M >> 2) + WPC - 1) / WPC);
+                if (add_residual)
+                    gemv_f16_f32acc_r4_kernel<WPC, true><<<gr, bl, 0, stream>>>(d_W_mk, d_X_nk, d_bias, d_Y_nm, M, K);
+                else
+                    gemv_f16_f32acc_r4_kernel<WPC, false><<<gr, bl, 0, stream>>>(d_W_mk, d_X_nk, d_bias, d_Y_nm, M, K);
+                return;
+            }
+            // Medium M<=1152, K<=1024 (qkv 1152x896, o 896x896): 2 K-warps x 4 rows/CTA -> 448..576 waves + 4x x-reuse!
+            constexpr int KW = 2;
+            dim3 bl(32, KW), gr(M >> 2);
+            if (add_residual)
+                gemv_f16_f32acc_r4_ksplit_kernel<KW, true><<<gr, bl, 0, stream>>>(d_W_mk, d_X_nk, d_bias, d_Y_nm, M, K);
+            else
+                gemv_f16_f32acc_r4_ksplit_kernel<KW, false><<<gr, bl, 0, stream>>>(d_W_mk, d_X_nk, d_bias, d_Y_nm, M, K);
+            return;
+        }
         constexpr int RPC = 4;
         dim3 bl(32, RPC), gr((M + RPC - 1) / RPC);
         if (add_residual)
@@ -458,12 +659,22 @@ inline void cv3_linear(
     } else {
         // Native F32 (e.g. llm_decoder, spk_affine, f0 classifier)
         if (N == 1) {
-            constexpr int RPC = 4;
-            dim3 bl(32, RPC), gr((M + RPC - 1) / RPC);
-            if (add_residual)
-                gemv_f32_kernel<RPC, true><<<gr, bl, 0, stream>>>(reinterpret_cast<const float*>(W.dev_ptr), d_X_nk, d_bias, d_Y_nm, M, K);
-            else
-                gemv_f32_kernel<RPC, false><<<gr, bl, 0, stream>>>(reinterpret_cast<const float*>(W.dev_ptr), d_X_nk, d_bias, d_Y_nm, M, K);
+            if ((K & 3) == 0 && M >= 1024) {
+                constexpr int WPC = 4;
+                int n_r4 = (M + 3) >> 2;
+                dim3 bl(32, WPC), gr((n_r4 + WPC - 1) / WPC);
+                if (add_residual)
+                    gemv_f32_r4_kernel<WPC, true><<<gr, bl, 0, stream>>>(reinterpret_cast<const float*>(W.dev_ptr), d_X_nk, d_bias, d_Y_nm, M, K);
+                else
+                    gemv_f32_r4_kernel<WPC, false><<<gr, bl, 0, stream>>>(reinterpret_cast<const float*>(W.dev_ptr), d_X_nk, d_bias, d_Y_nm, M, K);
+            } else {
+                constexpr int RPC = 4;
+                dim3 bl(32, RPC), gr((M + RPC - 1) / RPC);
+                if (add_residual)
+                    gemv_f32_kernel<RPC, true><<<gr, bl, 0, stream>>>(reinterpret_cast<const float*>(W.dev_ptr), d_X_nk, d_bias, d_Y_nm, M, K);
+                else
+                    gemv_f32_kernel<RPC, false><<<gr, bl, 0, stream>>>(reinterpret_cast<const float*>(W.dev_ptr), d_X_nk, d_bias, d_Y_nm, M, K);
+            }
         } else {
             float alpha = 1.0f, beta = add_residual ? 1.0f : 0.0f;
             ROCBLAS_CHECK(rocblas_set_stream(gs.rb, stream));
