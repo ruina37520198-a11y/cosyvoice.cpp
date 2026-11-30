@@ -10,7 +10,7 @@ Standalone, zero-GGML native AMD ROCm HIP inference engine for **CosyVoice3-2512
 | **Base TTS Model** | [FunAudioLLM/CosyVoice3-2512](https://github.com/FunAudioLLM/CosyVoice) (24 kHz native, Apache-2.0) |
 | **Optional 48 kHz BWE** | [AP-BWE 24k→48k](https://github.com/yxlu-0102/AP-BWE) (separate optional `.rbwe`, MIT) |
 | **Prebuilt Binary & Standard Weights** | [Hugging Face: `Roland2531/CosyVoice3-2512-RDNA-HIP`](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP) (`bin/rdna_cosyvoice.exe` + `.rcv3` & `.rbwe`) |
-| **Repository Branch** | [GitHub: `ruina37520198-a11y/cosyvoice.cpp` (`optimized`)](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/optimized) |
+| **Repository Branch** | [GitHub: `ruina37520198-a11y/cosyvoice.cpp` (`main`)](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/main) |
 | **Verified Hardware** | **AMD Radeon RX 9070 (`gfx1201`) hardware-verified** (Windows x64); RDNA 3 (`gfx1100–1103`) & `gfx1200` compiled + ISA zero-spill audited only |
 
 > **Unofficial community implementation:** This engine is an independent native HIP re-implementation of CosyVoice3-2512 inference and is not affiliated with or endorsed by FunAudioLLM / Alibaba.
