@@ -10,7 +10,7 @@ Standalone, zero-GGML native AMD ROCm HIP inference engine for **CosyVoice3-2512
 | **Base TTS Model** | [FunAudioLLM/CosyVoice3-2512](https://github.com/FunAudioLLM/CosyVoice) (24 kHz native, Apache-2.0) |
 | **Optional 48 kHz BWE** | [AP-BWE 24k→48k](https://github.com/yxlu-0102/AP-BWE) (separate optional `.rbwe`, MIT) |
 | **Prebuilt Binary & Standard Weights** | [Hugging Face: `Roland2531/CosyVoice3-2512-RDNA-HIP`](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP) (`bin/rdna_cosyvoice.exe` + `.rcv3` & `.rbwe`) |
-| **Repository Branch** | [GitHub: `ruina37520198-a11y/cosyvoice.cpp` (`aitable-optimized`)](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/aitable-optimized) |
+| **Repository Branch** | [GitHub: `ruina37520198-a11y/cosyvoice.cpp` (`optimized`)](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/optimized) |
 | **Verified Hardware** | **AMD Radeon RX 9070 (`gfx1201`) hardware-verified** (Windows x64); RDNA 3 (`gfx1100–1103`) & `gfx1200` compiled + ISA zero-spill audited only |
 
 > **Unofficial community implementation:** This engine is an independent native HIP re-implementation of CosyVoice3-2512 inference and is not affiliated with or endorsed by FunAudioLLM / Alibaba.
@@ -41,9 +41,9 @@ Please report RDNA 3 (`gfx110x`) or `gfx1200` real-hardware test results via Git
   - Streaming synthesis (`--stream --chunk-tokens 125`) with bidirectional DiT (`ditkv0`), locked `emitted_mel_frames`, cosine crossfade handoff, and deferred 44-byte RIFF/WAV header emission.
 - **LoRA / Voice Overlay Compatibility:**
   - Startup GPU merge for `cosyvoice3-voice-overlay-v1` GGUF adapters (`--voice-adapter`, `--voice-adapter-scale`), supporting both F16 and Q8I base `.rcv3` models.
-  - Dynamic per-request rank-4 Q/V ASMR LoRA hot-toggle (`AITABLE_COSY_ASMR_F32` / `--asmr-lora`) with exact restoration (`max_abs_diff = 0.0`).
+  - Dynamic per-request rank-4 Q/V ASMR LoRA hot-toggle (`--asmr-lora` (or env override)) with exact restoration (`max_abs_diff = 0.0`).
 - **OpenAI-Compatible HTTP Server + CLI:**
-  - `GET /healthz`, `GET /v1/models`, `POST /v1/audio/speech` (`wav` and `pcm`, streaming & non-streaming), `GET /aitable/progress/<32hex>`, plus standalone one-shot CLI mode.
+  - `GET /healthz`, `GET /v1/models`, `POST /v1/audio/speech` (`wav` and `pcm`, streaming & non-streaming), plus standalone one-shot CLI mode.
 
 ---
 

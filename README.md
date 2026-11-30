@@ -1,20 +1,20 @@
-# CosyVoice.cpp — AiTable Optimized & Native RDNA-HIP Editions
+# CosyVoice.cpp — Optimized Vulkan & Native AMD RDNA-HIP Editions
 
-Community fork of [Lourdle/cosyvoice.cpp](https://github.com/Lourdle/cosyvoice.cpp) (`v0.2.1`, commit `81ce60c`), hosting both the optimized GGML/Vulkan runtime (`v0.2.1-r2`) and the standalone native AMD **RDNA 4 / RDNA 3 HIP** CosyVoice3-2512 engine (`rdna-hip v1.0`).
+Community fork of [Lourdle/cosyvoice.cpp](https://github.com/Lourdle/cosyvoice.cpp) (`v0.2.1`, commit `81ce60c`), providing both the **Optimized GGML/Vulkan Runtime (`v0.2.1-r2`)** and the standalone **Native AMD RDNA 4 / RDNA 3 HIP Engine (`rdna-hip v1.0`)**.
 
-## Editions & Branches in This Repository
+## Editions & Branches
 
-| Edition / Version | Branch / Path | Backend | Base Model & Features | Prebuilt Binary & Weights |
+| Edition / Version | Branch / Path | Backend | Base Model & Key Additions | Prebuilt Binary & Weights |
 |---|---|---|---|---|
-| **Native RDNA 4 / RDNA 3 HIP Engine (`v1.0`)** | [`aitable-optimized` → `rdna-hip/`](rdna-hip/README.md) | Native AMD ROCm HIP (zero GGML) | CosyVoice3-2512 `.rcv3` (`F16` / `Q8I-G64`), startup LoRA overlay, dynamic ASMR LoRA, optional 24 kHz → 48 kHz AP-BWE (`.rbwe`) | [Hugging Face: `Roland2531/CosyVoice3-2512-RDNA-HIP`](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP) (`bin/rdna_cosyvoice.exe` + 4 standard weights) |
-| **Optimized C++ / GGML Vulkan Runtime (`v0.2.1-r2`)** | `aitable-optimized` (repo root) | GGML Vulkan / CPU / CUDA | `v0.2.1` + L0–L17 `INSTRUCT` isolation mask, streaming mel crossfade, deferred WAV header, BALANCED KV & Vulkan fixes | [Hugging Face: `Roland2531/cosyvoice.cpp-AiTable-Vulkan-Windows-x64`](https://huggingface.co/Roland2531/cosyvoice.cpp-AiTable-Vulkan-Windows-x64) |
+| **Native AMD RDNA 4 / RDNA 3 HIP Engine (`v1.0`)** | [`optimized` → `rdna-hip/`](rdna-hip/README.md) | Native AMD ROCm HIP (zero GGML) | CosyVoice3-2512 `.rcv3` (`F16` / `Q8I-G64`), startup LoRA overlay, dynamic LoRA hot-toggle, optional 24 kHz → 48 kHz AP-BWE (`.rbwe`) | [Hugging Face: `Roland2531/CosyVoice3-2512-RDNA-HIP`](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP) (`bin/rdna_cosyvoice.exe` + 4 standard weights) |
+| **Optimized C++ / GGML Vulkan Runtime (`v0.2.1-r2`)** | `optimized` (repo root) | GGML Vulkan / CPU / CUDA | `v0.2.1` + L0–L17 `INSTRUCT` isolation mask, streaming mel crossfade, deferred WAV header, BALANCED KV & Vulkan optimizations | [Hugging Face: Windows x64 Vulkan Build](https://huggingface.co/Roland2531/cosyvoice.cpp-AiTable-Vulkan-Windows-x64) |
 | **Voice Overlay Training Toolkit** | [`feature/voice-overlay-training`](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/feature/voice-overlay-training) | PyTorch / ROCm | Standalone LoRA voice-overlay training & evaluation scripts | Source only |
 | **Upstream Baseline (`v0.2.1`)** | [`main`](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/main) | GGML | Unmodified upstream `Lourdle/cosyvoice.cpp` (`81ce60c`) | Upstream releases |
 
-### Highlights of This Branch (`aitable-optimized`)
+### Release Highlights (`optimized` Branch)
 
 - **Native AMD RDNA-HIP Engine (`rdna-hip/`, `v1.0` — 2026-11-30):** Standalone Windows x64 ROCm HIP executable (`rdna_cosyvoice.exe`) supporting `F16` lossless and `Q8I-G64` quantized `.rcv3` models plus optional 48 kHz AP-BWE (`.rbwe`). **Real-hardware verified on AMD Radeon RX 9070 (`gfx1201`)**; RDNA 3 (`gfx1100–1103`) and `gfx1200` are compiled and ISA zero-spill audited (`72/72` kernels, `0` spills) without real-silicon runs yet. See [`rdna-hip/README.md`](rdna-hip/README.md).
-- **Optimized GGML/Vulkan Runtime (`v0.2.1-r2`, `0.2.1-aitable-instmask-seamfix-20261124`):** Tested on Windows with GGML `b12359` and Vulkan on RX 9070. Masks instruction-body keys on layers 0–17 during `INSTRUCT` synthesis (keeping upper layers for style; `ZERO_SHOT`, `CROSS_LINGUAL`, and active dynamic ASMR LoRA bypass the mask), adds streaming mel handoff, deferred streaming WAV headers, generated/emitted token tracking, BALANCED KV fixes, and Vulkan optimizations. See [`tests/inst-mask-boundaries.cpp`](tests/inst-mask-boundaries.cpp) and [`tests/README.md`](tests/README.md).
+- **Optimized GGML/Vulkan Runtime (`v0.2.1-r2`):** Tested on Windows with GGML `b12359` and Vulkan on RX 9070. During `INSTRUCT` synthesis, layers 0–17 mask instruction-body keys while upper layers retain style access (`ZERO_SHOT`, `CROSS_LINGUAL`, and active dynamic LoRA bypass the mask). Also includes streaming mel handoff, deferred streaming WAV headers, generated/emitted token tracking, BALANCED KV fixes, and Vulkan optimizations. See [`tests/inst-mask-boundaries.cpp`](tests/inst-mask-boundaries.cpp) and [`tests/README.md`](tests/README.md).
 
 ---
 
