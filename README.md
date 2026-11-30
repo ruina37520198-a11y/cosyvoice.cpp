@@ -1,12 +1,19 @@
-# CosyVoice.cpp
+# CosyVoice.cpp — Voice Overlay LoRA Training Branch (`feature/voice-overlay-training`)
 
-## AiTable r2 for CosyVoice.cpp v0.2.1
+This branch hosts the standalone, cross-platform **PyTorch (`CUDA` / `ROCm`)** toolchain for fine-tuning the `CosyVoice3-2512` Speech-Token LLM with **Rank-16 rsLoRA + LoRA+** and exporting lightweight native `cosyvoice3-voice-overlay-v1` GGUF overlays (`~33.6 MB` in F32).
 
-This branch publishes the native source changes in `0.2.1-aitable-instmask-seamfix-20261124` (revision r2), based on [upstream commit 81ce60c](https://github.com/Lourdle/cosyvoice.cpp/commit/81ce60cd682ff44b8ab4a9226c097b4aff64d1f6). The tested Windows configuration uses GGML b12359 and Vulkan on a Radeon RX 9070.
+## Quick Navigation
 
-During INSTRUCT synthesis, the TASK row and subsequent speech-token queries on layers 0–17 mask instruction-body keys. Upper layers retain access to style information. Explicit mode tracking and tokenizer-derived boundaries cover both high-level requests and low-level token arrays. ZERO_SHOT, CROSS_LINGUAL and active dynamic ASMR LoRA bypass the instruction mask. See [the model-backed boundary test](tests/inst-mask-boundaries.cpp) and [native test instructions](tests/README.md).
+| What you need | Where to go |
+|---|---|
+| **Training Toolkit Quickstart (EN)** | [`tools/voice_overlay_training/README.md`](tools/voice_overlay_training/README.md) |
+| **Full Training & Deployment Guide (繁體中文)** | [`docs/VOICE_OVERLAY_TRAINING_zh.md`](docs/VOICE_OVERLAY_TRAINING_zh.md) |
+| **Inference Runtime (`main` — Optimized Vulkan + RDNA-HIP v1.0)** | [`main` branch](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/main) · [`rdna-hip/`](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/main/rdna-hip) |
+| **Prebuilt RDNA-HIP Binary & Standard Weights (HF)** | [Hugging Face: `Roland2531/CosyVoice3-2512-RDNA-HIP`](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP) |
 
-Other changes include streaming mel handoff, deferred streaming WAV headers, generated/emitted token tracking, BALANCED KV fixes and Vulkan optimizations. This branch includes the combined changes. In a separate mask-only experiment on the base F16 model with a public reference, three fixed-seed replays avoided an instruction tail heard on the upstream build. One earlier sentence in the sequence lost its final question with the mask enabled on one seed. Evaluate complete utterances and style across target voices.
+> Exported `cosyvoice3-voice-overlay-v1` GGUF overlays are compatible with both the optimized GGML/Vulkan `cosyvoice.cpp` runtime (`main`) and the native AMD RDNA 4/3 HIP engine (`main/rdna-hip`, both `F16` and `Q8I` `.rcv3` base weights) via `--voice-adapter` and `--voice-adapter-scale`.
+
+---
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue.svg)]()
@@ -184,7 +191,7 @@ Current backend test results are as follows:
 
 ## Documentation
 
-For inference and deployment, use the [r2 runtime branch](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/codex/aitable-v0.2.1-r2). To train a voice overlay, start with the [training toolkit](tools/voice_overlay_training/README.md) or the [Chinese training guide](docs/VOICE_OVERLAY_TRAINING_zh.md).
+For inference and deployment, use the [`main` branch](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/main) (optimized Vulkan runtime & native AMD RDNA-HIP engine in [`rdna-hip/`](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/main/rdna-hip)). To train a voice overlay, start with the [training toolkit](tools/voice_overlay_training/README.md) or the [Chinese training guide](docs/VOICE_OVERLAY_TRAINING_zh.md).
 - **Build guide:** [docs/BUILD.md](docs/BUILD.md)
 - **Tooling guide:** [docs/TOOLS.md](docs/TOOLS.md)
 - **Streaming / DiT KV cache / buffer policies:** [docs/STREAMING.md](docs/STREAMING.md)

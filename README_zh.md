@@ -1,4 +1,19 @@
-﻿# CosyVoice.cpp
+# CosyVoice.cpp — 音色 Overlay LoRA 训练分支（`feature/voice-overlay-training`）
+
+本分支提供独立的跨平台 **PyTorch（`CUDA` / `ROCm`）** 训练工具链，用于针对 `CosyVoice3-2512` Speech-Token LLM 进行 **Rank-16 rsLoRA + LoRA+** 微调，并直接导出轻量原生 `cosyvoice3-voice-overlay-v1` GGUF 文件（F32 约 `33.6 MB`）。
+
+## 快速导航
+
+| 需求 | 入口 |
+|---|---|
+| **完整训练与部署指南（繁體中文）** | [`docs/VOICE_OVERLAY_TRAINING_zh.md`](docs/VOICE_OVERLAY_TRAINING_zh.md) |
+| **训练工具快速入门（EN）** | [`tools/voice_overlay_training/README.md`](tools/voice_overlay_training/README.md) |
+| **语音合成推理主分支（`main` — 优化 Vulkan + RDNA-HIP v1.0）** | [`main` 分支](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/main) · [`rdna-hip/`](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/main/rdna-hip) |
+| **预编译 RDNA-HIP 引擎与标准权重（HF）** | [Hugging Face: `Roland2531/CosyVoice3-2512-RDNA-HIP`](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP) |
+
+> 导出的 `cosyvoice3-voice-overlay-v1` GGUF Overlay 同时兼容 `main` 分支的优化版 GGML/Vulkan 运行时与原生 AMD RDNA 4/3 HIP 引擎（`main/rdna-hip`，支持 `F16` 与 `Q8I` `.rcv3` 底座），均可透过 `--voice-adapter` 与 `--voice-adapter-scale` 加载。
+
+---
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue.svg)]()
@@ -176,7 +191,7 @@ flowchart TD
 
 ## 文档
 
-运行语音合成请使用 [r2 推理分支](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/codex/aitable-v0.2.1-r2)。训练角色音色请参阅[中文训练指南](docs/VOICE_OVERLAY_TRAINING_zh.md)和[训练工具快速入门](tools/voice_overlay_training/README.md)。
+运行语音合成请使用 [`main` 主分支](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/main)（含优化版 Vulkan 运行时与 [`rdna-hip/`](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/main/rdna-hip) 原生 RDNA-HIP 引擎）。训练角色音色请参阅[中文训练指南](docs/VOICE_OVERLAY_TRAINING_zh.md)和[训练工具快速入门](tools/voice_overlay_training/README.md)。
 - **构建指南：** [docs/BUILD_zh.md](docs/BUILD_zh.md)
 - **工具说明：** [docs/TOOLS_zh.md](docs/TOOLS_zh.md)
 - **流式 TTS / DiT KV 缓存 / Buffer 策略：** [docs/STREAMING_zh.md](docs/STREAMING_zh.md)
