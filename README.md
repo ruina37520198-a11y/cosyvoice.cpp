@@ -8,6 +8,13 @@ During INSTRUCT synthesis, the TASK row and subsequent speech-token queries on l
 
 Other changes include streaming mel handoff, deferred streaming WAV headers, generated/emitted token tracking, BALANCED KV fixes and Vulkan optimizations. This branch includes the combined changes. In a separate mask-only experiment on the base F16 model with a public reference, three fixed-seed replays avoided an instruction tail heard on the upstream build. One earlier sentence in the sequence lost its final question with the mask enabled on one seed. Evaluate complete utterances and style across target voices.
 
+### Native AMD RDNA 4 / RDNA 3 HIP Engine (`rdna-hip/`)
+
+This branch also includes a standalone native ROCm HIP inference engine for CosyVoice3-2512 (`rdna-hip/`), supporting dual-precision `.rcv3` models (`F16` lossless and `Q8I-G64`), startup `cosyvoice3-voice-overlay-v1` LoRA merging, dynamic ASMR LoRA toggling, and optional native HIP 24 kHz → 48 kHz AP-BWE (`--bwe <model.rbwe>`). Hardware-verified on AMD Radeon RX 9070 (`gfx1201`, Windows x64); RDNA 3 (`gfx1100`–`gfx1103`) and `gfx1200` are compiled and ISA zero-spill audited (`72/72` kernels, `0` spills) without real-silicon runs yet.
+
+- **Engine Documentation, Benchmarks & Build Guide:** [`rdna-hip/README.md`](rdna-hip/README.md)
+- **Pre-converted Standard Weights (`.rcv3` & `.rbwe`):** [Roland2531/CosyVoice3-2512-RDNA-HIP on Hugging Face](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP)
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue.svg)]()
 [![GitHub Release](https://img.shields.io/github/v/release/Lourdle/cosyvoice.cpp)](https://github.com/Lourdle/cosyvoice.cpp/releases)
