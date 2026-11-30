@@ -1,19 +1,24 @@
-# CosyVoice.cpp
+# CosyVoice.cpp — AiTable Optimized & Native RDNA-HIP Editions
 
-## AiTable r2 for CosyVoice.cpp v0.2.1
+Community fork of [Lourdle/cosyvoice.cpp](https://github.com/Lourdle/cosyvoice.cpp) (`v0.2.1`, commit `81ce60c`), hosting both the optimized GGML/Vulkan runtime (`v0.2.1-r2`) and the standalone native AMD **RDNA 4 / RDNA 3 HIP** CosyVoice3-2512 engine (`rdna-hip v1.0`).
 
-This branch publishes the native source changes in `0.2.1-aitable-instmask-seamfix-20261124` (revision r2), based on [upstream commit 81ce60c](https://github.com/Lourdle/cosyvoice.cpp/commit/81ce60cd682ff44b8ab4a9226c097b4aff64d1f6). The tested Windows configuration uses GGML b12359 and Vulkan on a Radeon RX 9070.
+## Editions & Branches in This Repository
 
-During INSTRUCT synthesis, the TASK row and subsequent speech-token queries on layers 0–17 mask instruction-body keys. Upper layers retain access to style information. Explicit mode tracking and tokenizer-derived boundaries cover both high-level requests and low-level token arrays. ZERO_SHOT, CROSS_LINGUAL and active dynamic ASMR LoRA bypass the instruction mask. See [the model-backed boundary test](tests/inst-mask-boundaries.cpp) and [native test instructions](tests/README.md).
+| Edition / Version | Branch / Path | Backend | Base Model & Features | Prebuilt Binary & Weights |
+|---|---|---|---|---|
+| **Native RDNA 4 / RDNA 3 HIP Engine (`v1.0`)** | [`aitable-optimized` → `rdna-hip/`](rdna-hip/README.md) | Native AMD ROCm HIP (zero GGML) | CosyVoice3-2512 `.rcv3` (`F16` / `Q8I-G64`), startup LoRA overlay, dynamic ASMR LoRA, optional 24 kHz → 48 kHz AP-BWE (`.rbwe`) | [Hugging Face: `Roland2531/CosyVoice3-2512-RDNA-HIP`](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP) (`bin/rdna_cosyvoice.exe` + 4 standard weights) |
+| **Optimized C++ / GGML Vulkan Runtime (`v0.2.1-r2`)** | `aitable-optimized` (repo root) | GGML Vulkan / CPU / CUDA | `v0.2.1` + L0–L17 `INSTRUCT` isolation mask, streaming mel crossfade, deferred WAV header, BALANCED KV & Vulkan fixes | [Hugging Face: `Roland2531/cosyvoice.cpp-AiTable-Vulkan-Windows-x64`](https://huggingface.co/Roland2531/cosyvoice.cpp-AiTable-Vulkan-Windows-x64) |
+| **Voice Overlay Training Toolkit** | [`feature/voice-overlay-training`](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/feature/voice-overlay-training) | PyTorch / ROCm | Standalone LoRA voice-overlay training & evaluation scripts | Source only |
+| **Upstream Baseline (`v0.2.1`)** | [`main`](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/main) | GGML | Unmodified upstream `Lourdle/cosyvoice.cpp` (`81ce60c`) | Upstream releases |
 
-Other changes include streaming mel handoff, deferred streaming WAV headers, generated/emitted token tracking, BALANCED KV fixes and Vulkan optimizations. This branch includes the combined changes. In a separate mask-only experiment on the base F16 model with a public reference, three fixed-seed replays avoided an instruction tail heard on the upstream build. One earlier sentence in the sequence lost its final question with the mask enabled on one seed. Evaluate complete utterances and style across target voices.
+### Highlights of This Branch (`aitable-optimized`)
 
-### Native AMD RDNA 4 / RDNA 3 HIP Engine (`rdna-hip/`)
+- **Native AMD RDNA-HIP Engine (`rdna-hip/`, `v1.0` — 2026-11-30):** Standalone Windows x64 ROCm HIP executable (`rdna_cosyvoice.exe`) supporting `F16` lossless and `Q8I-G64` quantized `.rcv3` models plus optional 48 kHz AP-BWE (`.rbwe`). **Real-hardware verified on AMD Radeon RX 9070 (`gfx1201`)**; RDNA 3 (`gfx1100–1103`) and `gfx1200` are compiled and ISA zero-spill audited (`72/72` kernels, `0` spills) without real-silicon runs yet. See [`rdna-hip/README.md`](rdna-hip/README.md).
+- **Optimized GGML/Vulkan Runtime (`v0.2.1-r2`, `0.2.1-aitable-instmask-seamfix-20261124`):** Tested on Windows with GGML `b12359` and Vulkan on RX 9070. Masks instruction-body keys on layers 0–17 during `INSTRUCT` synthesis (keeping upper layers for style; `ZERO_SHOT`, `CROSS_LINGUAL`, and active dynamic ASMR LoRA bypass the mask), adds streaming mel handoff, deferred streaming WAV headers, generated/emitted token tracking, BALANCED KV fixes, and Vulkan optimizations. See [`tests/inst-mask-boundaries.cpp`](tests/inst-mask-boundaries.cpp) and [`tests/README.md`](tests/README.md).
 
-This branch also includes a standalone native ROCm HIP inference engine for CosyVoice3-2512 (`rdna-hip/`), supporting dual-precision `.rcv3` models (`F16` lossless and `Q8I-G64`), startup `cosyvoice3-voice-overlay-v1` LoRA merging, dynamic ASMR LoRA toggling, and optional native HIP 24 kHz → 48 kHz AP-BWE (`--bwe <model.rbwe>`). Hardware-verified on AMD Radeon RX 9070 (`gfx1201`, Windows x64); RDNA 3 (`gfx1100`–`gfx1103`) and `gfx1200` are compiled and ISA zero-spill audited (`72/72` kernels, `0` spills) without real-silicon runs yet.
+---
 
-- **Engine Documentation, Benchmarks & Build Guide:** [`rdna-hip/README.md`](rdna-hip/README.md)
-- **Pre-converted Standard Weights (`.rcv3` & `.rbwe`):** [Roland2531/CosyVoice3-2512-RDNA-HIP on Hugging Face](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP)
+## Upstream `cosyvoice.cpp` Documentation
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue.svg)]()

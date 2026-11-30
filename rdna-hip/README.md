@@ -1,9 +1,17 @@
-# CosyVoice3 Native AMD RDNA 4 / RDNA 3 HIP Engine (`rdna-hip`)
+# CosyVoice3 Native AMD RDNA 4 / RDNA 3 HIP Engine (`rdna-hip v1.0`)
 
 Standalone, zero-GGML native AMD ROCm HIP inference engine for **CosyVoice3-2512** (Speech LLM + Flow-Matching DiT + native FP32 HiFT vocoder) with an optional native HIP **AP-BWE** 24 kHz → 48 kHz neural bandwidth extension stage.
 
-- **Pre-converted Standard Weights (Hugging Face):** [Roland2531/CosyVoice3-2512-RDNA-HIP](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP)
-- **Source Code & Optimized `cosyvoice.cpp` Branch (GitHub):** [ruina37520198-a11y/cosyvoice.cpp (`codex/aitable-v0.2.1-r2`)](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/codex/aitable-v0.2.1-r2)
+## Version & Release Summary
+
+| Field | Value |
+|---|---|
+| **Engine Version** | `rdna-hip v1.0` (`2026-11-30`) |
+| **Base TTS Model** | [FunAudioLLM/CosyVoice3-2512](https://github.com/FunAudioLLM/CosyVoice) (24 kHz native, Apache-2.0) |
+| **Optional 48 kHz BWE** | [AP-BWE 24k→48k](https://github.com/yxlu-0102/AP-BWE) (separate optional `.rbwe`, MIT) |
+| **Prebuilt Binary & Standard Weights** | [Hugging Face: `Roland2531/CosyVoice3-2512-RDNA-HIP`](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP) (`bin/rdna_cosyvoice.exe` + `.rcv3` & `.rbwe`) |
+| **Repository Branch** | [GitHub: `ruina37520198-a11y/cosyvoice.cpp` (`aitable-optimized`)](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/aitable-optimized) |
+| **Verified Hardware** | **AMD Radeon RX 9070 (`gfx1201`) hardware-verified** (Windows x64); RDNA 3 (`gfx1100–1103`) & `gfx1200` compiled + ISA zero-spill audited only |
 
 > **Unofficial community implementation:** This engine is an independent native HIP re-implementation of CosyVoice3-2512 inference and is not affiliated with or endorsed by FunAudioLLM / Alibaba.
 
@@ -105,8 +113,8 @@ $env:ROCM_SDK_DEVEL = "C:\Program Files\AMD\ROCm\7.x"  # or pass -RocmRoot
 
 ## Downloading or Packing Weights
 
-### Option A: Download Pre-Converted Standard Weights (Recommended)
-Download from Hugging Face: **[Roland2531/CosyVoice3-2512-RDNA-HIP](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP)**
+### Option A: Download Prebuilt Binary & Standard Weights (Recommended)
+Download `bin/rdna_cosyvoice.exe` and standard `.rcv3` / `.rbwe` weights directly from Hugging Face: **[Roland2531/CosyVoice3-2512-RDNA-HIP](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP)**
 
 Verify checksums against [`SHA256SUMS.txt`](SHA256SUMS.txt).
 
