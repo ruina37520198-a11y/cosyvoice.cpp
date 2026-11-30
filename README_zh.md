@@ -1,4 +1,23 @@
-﻿# CosyVoice.cpp
+# CosyVoice.cpp — 优化 Vulkan 与原生 AMD RDNA-HIP 版本
+
+基于 [Lourdle/cosyvoice.cpp](https://github.com/Lourdle/cosyvoice.cpp)（`v0.2.1`，commit `81ce60c`）维护的社区分支，包含 **优化版 C++ / GGML Vulkan 推理运行时（`v0.2.1-r2`）** 以及独立的 **原生 AMD RDNA 4 / RDNA 3 HIP 推理引擎（`rdna-hip v1.0`）**。
+
+## 版本与分支总览
+
+| 版本 | 分支 / 路径 | 后端 | 基础模型与核心特性 | 预编译程序与标准权重 |
+|---|---|---|---|---|
+| **原生 AMD RDNA 4 / RDNA 3 HIP 引擎（`v1.0`）** | [`main` → `rdna-hip/`](rdna-hip/README.md) | 原生 AMD ROCm HIP（零 GGML） | CosyVoice3-2512 `.rcv3`（`F16` / `Q8I-G64`）、启动合并 LoRA Overlay、动态 LoRA 热切换、可选 24 kHz → 48 kHz AP-BWE（`.rbwe`） | [Hugging Face: `Roland2531/CosyVoice3-2512-RDNA-HIP`](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP)（`bin/rdna_cosyvoice.exe` + 4 份标准权重） |
+| **优化版 C++ / GGML Vulkan 运行时（`v0.2.1-r2`）** | `main`（仓库根目录） | GGML Vulkan / CPU / CUDA | `v0.2.1` + L0–L17 `INSTRUCT` 指令隔离遮罩、流式 Mel 接缝过渡、延迟 WAV 标头、BALANCED KV 与 Vulkan 优化 | [Hugging Face: Windows x64 Vulkan 构建](https://huggingface.co/Roland2531/cosyvoice.cpp-AiTable-Vulkan-Windows-x64) |
+| **音色 Overlay LoRA 训练工具集** | [`feature/voice-overlay-training`](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/feature/voice-overlay-training) | PyTorch（`CUDA` / `ROCm`） | 独立 Rank-16 rsLoRA + LoRA+ 训练、Replay 包与评估脚本（[快速入门](https://github.com/ruina37520198-a11y/cosyvoice.cpp/blob/feature/voice-overlay-training/tools/voice_overlay_training/README.md) · [中文指南](https://github.com/ruina37520198-a11y/cosyvoice.cpp/blob/feature/voice-overlay-training/docs/VOICE_OVERLAY_TRAINING_zh.md)） | 仅源码 |
+
+### `main` 分支重点说明
+
+- **原生 AMD RDNA-HIP 引擎（`rdna-hip/`，`v1.0` — 2026-11-30）：** 独立 Windows x64 ROCm HIP 可执行程序（`rdna_cosyvoice.exe`），支持 `F16` 无损与 `Q8I-G64` 量化 `.rcv3` 模型，以及可选 48 kHz AP-BWE（`.rbwe`）。**已在 AMD Radeon RX 9070（`gfx1201`）实机验证**；RDNA 3（`gfx1100–1103`）与 `gfx1200` 仅完成编译与 ISA 零 spill 审计（`72/72` kernel，0 spill），尚未实机测试。详见 [`rdna-hip/README.md`](rdna-hip/README.md)。
+- **优化版 GGML/Vulkan 运行时（`v0.2.1-r2`）：** 在 Windows + GGML `b12359` + RX 9070 Vulkan 上测试。`INSTRUCT` 合成时于第 0–17 层遮罩指令正文 key，保留高层风格控制（`ZERO_SHOT`、`CROSS_LINGUAL` 与启用中的动态 LoRA 不受遮罩影响），并包含流式 Mel 接缝平滑、延迟输出 WAV 标头、BALANCED KV 修复与 Vulkan 优化。详见 [`tests/inst-mask-boundaries.cpp`](tests/inst-mask-boundaries.cpp) 与 [`tests/README.md`](tests/README.md)。
+
+---
+
+## 上游 `cosyvoice.cpp` 文档
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue.svg)]()
