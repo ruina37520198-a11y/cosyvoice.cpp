@@ -6,7 +6,7 @@
 
 | 版本 | 分支 / 路径 | 后端 | 基础模型与核心特性 | 预编译程序与标准权重 |
 |---|---|---|---|---|
-| **原生 AMD RDNA 4 / RDNA 3 HIP 引擎（`v1.0`）** | [`main` → `rdna-hip/`](rdna-hip/README.md) | 原生 AMD ROCm HIP（零 GGML） | CosyVoice3-2512 `.rcv3`（`F16` / `Q8I-G64`）、启动合并 LoRA Overlay、动态 LoRA 热切换、可选 24 kHz → 48 kHz AP-BWE（`.rbwe`） | [Hugging Face: `Roland2531/CosyVoice3-2512-RDNA-HIP`](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP)（`bin/rdna_cosyvoice.exe` + 4 份标准权重） |
+| **原生 AMD RDNA 4 / RDNA 3 HIP 引擎（`v1.0`）** | [`main` → `rdna-hip/`](rdna-hip/README.md) | 原生 AMD ROCm HIP（零 GGML） | CosyVoice3-2512 `.rcv3`（`F16` / `Q8I-G64`）、启动合并 LoRA Overlay、动态 LoRA 热切换、可选 24 kHz → 48 kHz AP-BWE（`.rbwe`） | [Hugging Face: `Roland2531/CosyVoice3-2512-RDNA-HIP`](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP)（RX 9070 `gfx1201` 免安装 SDK 便携整合包 ZIP、独立 `bin/rdna_cosyvoice.exe` + 4 份标准权重） |
 | **优化版 C++ / GGML Vulkan 运行时（`v0.2.1-r2`）** | `main`（仓库根目录） | GGML Vulkan / CPU / CUDA | `v0.2.1` + L0–L17 `INSTRUCT` 指令隔离遮罩、流式 Mel 接缝过渡、延迟 WAV 标头、BALANCED KV 与 Vulkan 优化 | [Hugging Face: Windows x64 Vulkan 构建](https://huggingface.co/Roland2531/cosyvoice.cpp-AiTable-Vulkan-Windows-x64) |
 | **音色 Overlay LoRA 训练工具集** | [`feature/voice-overlay-training`](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/feature/voice-overlay-training) | PyTorch（`CUDA` / `ROCm`） | 独立 Rank-16 rsLoRA + LoRA+ 训练、Replay 包与评估脚本（[快速入门](https://github.com/ruina37520198-a11y/cosyvoice.cpp/blob/feature/voice-overlay-training/tools/voice_overlay_training/README.md) · [中文指南](https://github.com/ruina37520198-a11y/cosyvoice.cpp/blob/feature/voice-overlay-training/docs/VOICE_OVERLAY_TRAINING_zh.md)） | 仅源码 |
 

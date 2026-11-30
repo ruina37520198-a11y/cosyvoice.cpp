@@ -9,7 +9,7 @@ Standalone, zero-GGML native AMD ROCm HIP inference engine for **CosyVoice3-2512
 | **Engine Version** | `rdna-hip v1.0` (`2026-11-30`) |
 | **Base TTS Model** | [FunAudioLLM/CosyVoice3-2512](https://github.com/FunAudioLLM/CosyVoice) (24 kHz native, Apache-2.0) |
 | **Optional 48 kHz BWE** | [AP-BWE 24k→48k](https://github.com/yxlu-0102/AP-BWE) (separate optional `.rbwe`, MIT) |
-| **Prebuilt Binary & Standard Weights** | [Hugging Face: `Roland2531/CosyVoice3-2512-RDNA-HIP`](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP) (`bin/rdna_cosyvoice.exe` + `.rcv3` & `.rbwe`) |
+| **Prebuilt Portable Bundle & Weights** | [Hugging Face: `Roland2531/CosyVoice3-2512-RDNA-HIP`](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP) (`bin/rdna_cosyvoice-v1.0-win64-rocm10.2-gfx1201.zip` all-in-one RX 9070 bundle, standalone `bin/rdna_cosyvoice.exe`, plus `.rcv3` & `.rbwe`) |
 | **Repository Branch** | [GitHub: `ruina37520198-a11y/cosyvoice.cpp` (`main`)](https://github.com/ruina37520198-a11y/cosyvoice.cpp/tree/main) |
 | **Verified Hardware** | **AMD Radeon RX 9070 (`gfx1201`) hardware-verified** (Windows x64); RDNA 3 (`gfx1100–1103`) & `gfx1200` compiled + ISA zero-spill audited only |
 
@@ -98,7 +98,7 @@ All numbers below are from actual runs on an AMD Radeon RX 9070 (`gfx1201`) reco
 
 Requirements:
 - AMD ROCm HIP SDK for Windows (providing `lib\llvm\bin\clang++.exe`, `include\`, `lib\amdhip64.lib`, `lib\rocblas.lib`)
-- Runtime DLLs (`amdhip64_7.dll`, `rocblas.dll`, and `rocblas/library` tensile files) on `PATH`
+- Runtime DLLs on `PATH`: `amdhip64_7.dll`, `amd_comgr.dll`, `rocblas.dll`, `rocm_kpack.dll`, `libhipblaslt.dll`, `libtensilelite-host.dll`, `origami.dll`, plus `rocblas/library/`, `hipblaslt/library/<gfx>/`, and `.kpack/blas_lib_<gfx>.kpack` (all pre-bundled for `gfx1201` in the Hugging Face portable ZIP)
 
 ```powershell
 # Compile 6-architecture RDNA 4+3 fat binary (gfx1200/1201/1100/1101/1102/1103) + run zero-spill ISA audit
@@ -113,8 +113,11 @@ $env:ROCM_SDK_DEVEL = "C:\Program Files\AMD\ROCm\7.x"  # or pass -RocmRoot
 
 ## Downloading or Packing Weights
 
-### Option A: Download Prebuilt Binary & Standard Weights (Recommended)
-Download `bin/rdna_cosyvoice.exe` and standard `.rcv3` / `.rbwe` weights directly from Hugging Face: **[Roland2531/CosyVoice3-2512-RDNA-HIP](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP)**
+### Option A: Download Prebuilt Portable Bundle & Standard Weights (Recommended)
+Download directly from Hugging Face: **[Roland2531/CosyVoice3-2512-RDNA-HIP](https://huggingface.co/Roland2531/CosyVoice3-2512-RDNA-HIP)**
+
+- **RX 9070 (`gfx1201`) Plug-and-Play (No ROCm SDK needed):** `bin/rdna_cosyvoice-v1.0-win64-rocm10.2-gfx1201.zip` (`214.54 MiB`) — bundles `rdna_cosyvoice.exe`, all 7 required ROCm 10.2 runtime DLLs (`amdhip64_7.dll`, `amd_comgr.dll`, `rocblas.dll`, `rocm_kpack.dll`, `libhipblaslt.dll`, `libtensilelite-host.dll`, `origami.dll`), `rocblas/library/`, `hipblaslt/library/gfx1201/`, `.kpack/blas_lib_gfx1201.kpack`, and AMD component licenses (verified under a stripped system-only `PATH`). Requires AMD Adrenalin driver + Microsoft VC++ 2015–2022 Redistributable (x64).
+- **Other RDNA 4 (`gfx1200`) / RDNA 3 (`gfx1100–1103`) or Existing ROCm Users:** `bin/rdna_cosyvoice.exe` (`2.74 MiB` standalone 6-arch fat binary) paired with a system ROCm runtime providing the 7 DLLs and GPU kernel libraries matching your `gfx` target.
 
 Verify checksums against [`SHA256SUMS.txt`](SHA256SUMS.txt).
 
