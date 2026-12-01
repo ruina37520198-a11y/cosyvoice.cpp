@@ -235,8 +235,8 @@ static int run_regression_suite(
         auto gold_toks  = read_i32_file(gold_dir + "\\zh_short.emitted_toks.i32");
         auto gold_noise = read_f32_file(gold_dir + "\\zh_short.noise_buf.f32");
         auto gold_mel80 = read_f32_file(gold_dir + "\\zh_short_hift_cap\\call0.mel.bin");
-        auto mel  = eng.dit.synthesize_mel(gold_toks, prompt, gold_noise.data(), false, true);
-        auto mel2 = eng.dit.synthesize_mel(gold_toks, prompt, gold_noise.data(), false, true);
+        auto mel  = eng.dit.synthesize_mel(gold_toks, prompt, gold_noise.data(), gold_noise.size(), false, true);
+        auto mel2 = eng.dit.synthesize_mel(gold_toks, prompt, gold_noise.data(), gold_noise.size(), false, true);
         int T = (int)(mel.size() / 80);
         double s2 = 0.0, e2 = 0.0;
         float det_max_diff = 0.0f;
@@ -437,9 +437,10 @@ static int run_benchmark_suite(
     if (!ab_dir.empty()) std::filesystem::create_directories(cv3_path_from_utf8(ab_dir));
 
     // Warmup run (compiles/caches HIP graphs & rocBLAS handles)
+    // Warmup run (cross_lingual avoids unstable zero_shot runaway on arbitrary prompt fixtures!)
     {
         SynthesizeOptions w;
-        w.text = "你好。"; w.mode = "zero_shot"; w.stream = false; w.seed = 12345;
+        w.text = "你好。"; w.mode = "cross_lingual"; w.stream = false; w.seed = 12345;
         std::vector<float> dummy;
         (void)eng.synthesize(prompt, w, dummy);
     }
@@ -576,7 +577,7 @@ static int run_aligned_audition(
 
         eng.dit.reset_stream_state();
         auto tf0 = std::chrono::steady_clock::now();
-        auto mel = eng.dit.synthesize_mel(toks, prompt, noise_buf.data(), false, true);
+        auto mel = eng.dit.synthesize_mel(toks, prompt, noise_buf.data(), noise_buf.size(), false, true);
         double flow_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();
 
         double mel_snr = -1.0;

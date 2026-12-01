@@ -779,6 +779,7 @@ struct RdnaCosyVoiceEngine {
             }
         }
         if (llm.model != nullptr) llm.invalidate_graph();
+        if (dit.model != nullptr) dit.invalidate_graphs();
     }
 
     void load_asmr_lora(const std::string& path) {
@@ -858,12 +859,14 @@ struct RdnaCosyVoiceEngine {
             if (merr == hipSuccess) {
                 HIP_CHECK(hipStreamSynchronize(stream));
                 llm.invalidate_graph();
+                dit.invalidate_graphs();
                 if (d_shared_scratch) (void)hipFree(d_shared_scratch);
             } else {
                 const size_t old_sz = shared_scratch_bytes;
                 const int old_prefill = llm.max_prefill, old_dit = dit.max_mel, old_hift = hift.max_mel;
                 HIP_CHECK(hipStreamSynchronize(stream));
                 llm.invalidate_graph();
+                dit.invalidate_graphs();
                 if (d_shared_scratch) {
                     (void)hipFree(d_shared_scratch);
                     d_shared_scratch = nullptr;
@@ -914,6 +917,7 @@ struct RdnaCosyVoiceEngine {
         }
         (void)hipStreamSynchronize(stream);
         llm.invalidate_graph();
+        dit.invalidate_graphs();
         (void)hipFree(d_shared_scratch);
         d_shared_scratch = nullptr;
         shared_scratch_bytes = 0;
@@ -946,11 +950,13 @@ struct RdnaCosyVoiceEngine {
             if (merr == hipSuccess) {
                 HIP_CHECK(hipStreamSynchronize(stream));
                 llm.invalidate_graph();
+                dit.invalidate_graphs();
                 if (d_shared_scratch) (void)hipFree(d_shared_scratch);
             } else {
                 const size_t old_sz = shared_scratch_bytes;
                 HIP_CHECK(hipStreamSynchronize(stream));
                 llm.invalidate_graph();
+                dit.invalidate_graphs();
                 if (d_shared_scratch) {
                     (void)hipFree(d_shared_scratch);
                     d_shared_scratch = nullptr;
@@ -1003,13 +1009,72 @@ struct RdnaCosyVoiceEngine {
         for (int k = 1; k < 9; ++k) out[k] = dist(rng);
     }
 
-    Cv3InferenceMode resolve_mode(const std::string& mode_str, const std::string& inst, const PromptSpeechData& prompt) const {
+    enum Cv3ScriptFamily : int {
+        CV3_SCRIPT_UNKNOWN = 0,
+        CV3_SCRIPT_JA      = 1,
+        CV3_SCRIPT_KO      = 2,
+        CV3_SCRIPT_ZH      = 3,
+        CV3_SCRIPT_LATIN   = 4
+    };
+
+    static Cv3ScriptFamily detect_script_family(const std::string& s) {
+        bool has_kana = false, has_hangul = false, has_han = false, has_latin = false;
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(s.data());
+        const size_t n = s.size();
+        size_t i = 0;
+        while (i < n) {
+            // Skip bracketed vocal tags like [laughter]/[breath] and <|...|> markers
+            if (p[i] == '[') {
+                size_t j = i + 1;
+                while (j < n && ((p[j] >= 'a' && p[j] <= 'z') || (p[j] >= 'A' && p[j] <= 'Z') || p[j] == '_' || p[j] == '-')) ++j;
+                if (j > i + 1 && j < n && p[j] == ']') { i = j + 1; continue; }
+            }
+            if (p[i] == '<' && i + 1 < n && p[i + 1] == '|') {
+                size_t j = s.find("|>", i + 2);
+                if (j != std::string::npos) { i = j + 2; continue; }
+            }
+            uint32_t cp = 0;
+            if (!cv3_decode_utf8_scalar(p, n, i, cp)) return CV3_SCRIPT_UNKNOWN;
+
+            // Strict script-bearing letter ranges (exclude punctuation/prolonged marks '・' U+30FB, 'ー' U+30FC, 'ｰ' U+FF70, '×', '÷'!)
+            if ((cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x30A1 && cp <= 0x30FA) ||
+                (cp >= 0xFF66 && cp <= 0xFF9D && cp != 0xFF70)) {
+                has_kana = true;
+            } else if ((cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0x1100 && cp <= 0x11FF) || (cp >= 0x3131 && cp <= 0x318E)) {
+                has_hangul = true;
+            } else if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) ||
+                       (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0x20000 && cp <= 0x2EE5F)) {
+                has_han = true;
+            } else if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
+                       (cp >= 0x00C0 && cp <= 0x024F && cp != 0x00D7 && cp != 0x00F7)) {
+                has_latin = true;
+            }
+        }
+        if (has_kana)   return CV3_SCRIPT_JA;
+        if (has_hangul) return CV3_SCRIPT_KO;
+        if (has_han)    return CV3_SCRIPT_ZH;
+        if (has_latin)  return CV3_SCRIPT_LATIN;
+        return CV3_SCRIPT_UNKNOWN;
+    }
+
+    Cv3InferenceMode resolve_mode(const std::string& mode_str, const std::string& inst,
+                                  const PromptSpeechData& prompt, const std::string& clean_text = "") const {
         if (mode_str == "instruct")      return CV3_MODE_INSTRUCT;
         if (mode_str == "zero_shot")     return CV3_MODE_ZERO_SHOT;
         if (mode_str == "cross_lingual") return CV3_MODE_CROSS_LINGUAL;
         if (!inst.empty())               return CV3_MODE_INSTRUCT;
-        if (!prompt.text.empty())        return CV3_MODE_ZERO_SHOT;
-        return CV3_MODE_CROSS_LINGUAL;
+        if (prompt.text.empty())         return CV3_MODE_CROSS_LINGUAL;
+        if (cv3_is_corrupted_prompt_text(prompt.text)) {
+            return CV3_MODE_CROSS_LINGUAL; // Avoid poisoning LLM with corrupted/mojibake prompt transcript
+        }
+        if (!clean_text.empty()) {
+            Cv3ScriptFamily ps = detect_script_family(prompt.text);
+            Cv3ScriptFamily ts = detect_script_family(clean_text);
+            if (ps != CV3_SCRIPT_UNKNOWN && ts != CV3_SCRIPT_UNKNOWN && ps != ts) {
+                return CV3_MODE_CROSS_LINGUAL; // Cross-language prompt vs input -> official cross_lingual mode
+            }
+        }
+        return CV3_MODE_ZERO_SHOT;
     }
 
     // Synthesize a single text-token chunk with full streaming (ct=125, ditkv0, cosine crossfade, FP32 HiFT)!
@@ -1056,10 +1121,11 @@ struct RdnaCosyVoiceEngine {
             }
 
             // 1. Flow Matching DiT (ditkv0 bidirectional + built-in emitted_mel_frames lock & cosine crossfade!)
-            size_t mel_len1 = prompt.mel_len1;
-            size_t mel_len2 = emitted_so_far.size() * (size_t)model.cfg.token_mel_ratio;
-            size_t total_T  = mel_len1 + mel_len2;
-            ensure_scratch_capacity(0, static_cast<int>(total_T), 0);
+            // Size BOTH scratch and noise pool from the exact token-derived T_mel (and >= prompt.mel_len1, T_tok)!
+            const size_t total_toks = prompt.tokens.size() + emitted_so_far.size();
+            const size_t tok_mel_T  = total_toks * static_cast<size_t>(model.cfg.token_mel_ratio);
+            const size_t total_T    = std::max<size_t>(static_cast<size_t>(prompt.mel_len1) + emitted_so_far.size() * static_cast<size_t>(model.cfg.token_mel_ratio), tok_mel_T);
+            ensure_scratch_capacity(0, static_cast<int>(std::max<size_t>(total_T, total_toks)), 0);
             if (flow_noise_pool.size() < total_T * 80) {
                 if (!generate_gaussian_noise(chunk_seed, std::max<size_t>(total_T, 1024) * 80, flow_noise_pool, 0xF10B2025u, opts.cancel)) {
                     stats.cancelled = true; cb_ok = false; return;
@@ -1067,7 +1133,7 @@ struct RdnaCosyVoiceEngine {
             }
 
             auto tf0 = std::chrono::steady_clock::now();
-            auto full_mel = dit.synthesize_mel(emitted_so_far, prompt, flow_noise_pool.data(), opts.stream, is_final, opts.cancel);
+            auto full_mel = dit.synthesize_mel(emitted_so_far, prompt, flow_noise_pool.data(), flow_noise_pool.size(), opts.stream, is_final, opts.cancel);
             stats.flow_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();
             if (opts.cancel && opts.cancel->load(std::memory_order_acquire)) {
                 stats.cancelled = true; cb_ok = false; return;
@@ -1309,7 +1375,7 @@ struct RdnaCosyVoiceEngine {
         }
 
         // 2. Resolve mode & build prompt_text / prompt_speech tokens
-        Cv3InferenceMode mode = resolve_mode(opts.mode, opts.instruction, prompt);
+        Cv3InferenceMode mode = resolve_mode(opts.mode, opts.instruction, prompt, clean_text);
         std::vector<int> prompt_text_toks;
         std::vector<int> prompt_speech_toks;
 
@@ -1482,13 +1548,15 @@ struct RdnaCosyVoiceEngine {
     }
 
     void destroy() {
+        if (stream) (void)hipStreamSynchronize(stream);
         llm.destroy();
         dit.destroy();
         hift.destroy();
         bwe.destroy();
         if (d_shared_scratch) { (void)hipFree(d_shared_scratch); d_shared_scratch = nullptr; }
-        if (stream) { (void)hipStreamDestroy(stream); stream = nullptr; }
+        // Destroy rocBLAS handle BEFORE destroying the stream it references!
         if (rb) { (void)rocblas_destroy_handle(rb); rb = nullptr; }
+        if (stream) { (void)hipStreamDestroy(stream); stream = nullptr; }
         model.free_gpu();
     }
     ~RdnaCosyVoiceEngine() { destroy(); }

@@ -496,9 +496,11 @@ struct Rcv3Model {
         }
         cfg.scale_factor = cfg.hop_len * cfg.upsample_rates[0] * cfg.upsample_rates[1] * cfg.upsample_rates[2];
 
-        if (cfg.sample_rate <= 0 || cfg.llm_layers <= 0 || cfg.dit_depth <= 0 ||
-            cfg.diffusion_steps <= 0 || cfg.t_span.size() < static_cast<size_t>(cfg.diffusion_steps + 1) ||
-            cfg.scale_factor <= 0 || cfg.llm_speech_vocab <= 0 || cfg.stop_tokens.empty()) {
+        if (cfg.sample_rate <= 0 || cfg.llm_layers <= 0 || cfg.llm_layers > 256 ||
+            cfg.dit_depth <= 0 || cfg.dit_depth > 256 ||
+            cfg.diffusion_steps <= 0 || cfg.diffusion_steps > 1024 ||
+            cfg.t_span.size() < static_cast<size_t>(cfg.diffusion_steps) + 1ull ||
+            cfg.scale_factor <= 0 || cfg.llm_vocab <= 0 || cfg.llm_speech_vocab <= 0 || cfg.stop_tokens.empty()) {
             throw std::runtime_error("Invalid RCV3 model configuration metadata");
         }
 
@@ -751,6 +753,87 @@ struct PromptSpeechData {
     std::vector<float>   embedding;  // [192]
 };
 
+// Validate a 2D linear weight tensor's device residency, shape [M, K], dtype, and exact byte extent.
+inline void cv3_validate_linear_tensor(const Rcv3Tensor& t, uint64_t M, uint64_t K, bool allow_f32 = false) {
+    if (!t.vram_resident || !t.dev_ptr)
+        throw std::runtime_error("Linear weight not GPU-resident: " + t.name);
+    if (t.ndims != 2 || t.ne[0] != M || t.ne[1] != K)
+        throw std::runtime_error("Linear weight shape mismatch: " + t.name);
+    if (t.dtype == RCV3_DTYPE_F16) {
+        if (t.nbytes != M * K * sizeof(__half))
+            throw std::runtime_error("Linear F16 weight byte-size mismatch: " + t.name);
+    } else if (t.dtype == RCV3_DTYPE_Q8I_G64) {
+        if ((M % 64) != 0 || (K % 64) != 0 || t.nbytes != (M / 32) * (K / 64) * 17ull * 32ull * sizeof(uint32_t))
+            throw std::runtime_error("Linear Q8I-G64 weight byte-size mismatch: " + t.name);
+    } else if (allow_f32 && t.dtype == RCV3_DTYPE_F32) {
+        if (t.nbytes != M * K * sizeof(float))
+            throw std::runtime_error("Linear F32 weight byte-size mismatch: " + t.name);
+    } else {
+        throw std::runtime_error("Linear weight unsupported dtype: " + t.name);
+    }
+}
+
+inline void cv3_validate_f32_1d_tensor(const Rcv3Tensor& t, uint64_t N) {
+    if (!t.vram_resident || !t.dev_ptr || t.dtype != RCV3_DTYPE_F32 || t.nbytes != N * sizeof(float))
+        throw std::runtime_error("1D F32 tensor residency/size mismatch: " + t.name);
+}
+
+// Strict UTF-8 scalar decoder shared by prompt validation & script detection.
+// Advances `i` and returns true with decoded Unicode scalar `cp` on valid UTF-8, or false on malformed bytes.
+inline bool cv3_decode_utf8_scalar(const uint8_t* p, size_t n, size_t& i, uint32_t& cp) {
+    if (i >= n) return false;
+    uint8_t c = p[i];
+    if (c < 0x80) {
+        cp = c;
+        i += 1;
+        return true;
+    }
+    if ((c & 0xE0) == 0xC0) {
+        if (i + 1 >= n || (p[i + 1] & 0xC0) != 0x80) return false;
+        cp = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)(p[i + 1] & 0x3F);
+        if (cp < 0x80) return false;
+        i += 2;
+        return true;
+    }
+    if ((c & 0xF0) == 0xE0) {
+        if (i + 2 >= n || (p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80) return false;
+        cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(p[i + 1] & 0x3F) << 6) | (uint32_t)(p[i + 2] & 0x3F);
+        if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+        i += 3;
+        return true;
+    }
+    if ((c & 0xF8) == 0xF0) {
+        if (i + 3 >= n || (p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80 || (p[i + 3] & 0xC0) != 0x80) return false;
+        cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(p[i + 1] & 0x3F) << 12) |
+             ((uint32_t)(p[i + 2] & 0x3F) << 6) | (uint32_t)(p[i + 3] & 0x3F);
+        if (cp < 0x10000 || cp > 0x10FFFF) return false;
+        i += 4;
+        return true;
+    }
+    return false;
+}
+
+// Heuristic detector for corrupted / mojibake UTF-8 prompt transcripts (malformed UTF-8, C0/C1 control chars,
+// U+FFFD replacement chars, or Private Use Area codepoints commonly produced by Big5/CP950 damage).
+// Explicit --mode zero_shot overrides this heuristic.
+inline bool cv3_is_corrupted_prompt_text(const std::string& s) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(s.data());
+    const size_t n = s.size();
+    size_t i = 0;
+    while (i < n) {
+        uint32_t cp = 0;
+        if (!cv3_decode_utf8_scalar(p, n, i, cp)) return true;
+        if ((cp < 0x20 && cp != 0x09 && cp != 0x0A && cp != 0x0D) ||
+            (cp >= 0x7F && cp <= 0x9F) ||
+            cp == 0xFFFD ||
+            (cp >= 0xE000 && cp <= 0xF8FF) ||
+            (cp >= 0xF0000 && cp <= 0x10FFFF)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 inline PromptSpeechData load_prompt_speech_gguf(const std::string& path) {
     GgufFileView gg;
     gg.open(path);
@@ -826,6 +909,10 @@ inline PromptSpeechData load_prompt_speech_gguf(const std::string& path) {
         crc = cv3_crc32_update(&tok_len, sizeof(tok_len), crc);
         if (crc != cit->second)
             throw std::runtime_error("Prompt GGUF CRC32 checksum mismatch");
+    }
+
+    if (!out.text.empty() && cv3_is_corrupted_prompt_text(out.text)) {
+        std::fprintf(stderr, "[WARN] Prompt GGUF embedded transcript triggered mojibake/PUA heuristic; auto mode will fall back to cross_lingual (pass --mode zero_shot to override).\n");
     }
 
     return out;

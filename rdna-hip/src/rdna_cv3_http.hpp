@@ -376,7 +376,7 @@ public:
                 fd_set rfds;
                 FD_ZERO(&rfds);
                 FD_SET(sock_, &rfds);
-                timeval tv{0, 40000}; // 40ms poll
+                timeval tv{0, 2000}; // 2ms poll: ~0% CPU during synth, <=2ms stop() latency without mutating socket blocking mode
                 int sel = ::select(0, &rfds, nullptr, nullptr, &tv);
                 if (done_.load(std::memory_order_acquire)) break;
                 if (sel < 0) {
@@ -430,9 +430,21 @@ inline bool send_chunk(SOCKET s, const char* data, size_t len, size_t* out_paylo
     if (len == 0) return true;
     char hdr[32];
     int hl = std::snprintf(hdr, sizeof(hdr), "%zx\r\n", len);
-    if (!send_all(s, hdr, (size_t)hl)) return false;
-    if (!send_all(s, data, len, out_payload_sent)) return false;
-    return send_all(s, "\r\n", 2);
+    // Coalesce chunk framing + payload into a single send() to avoid TCP Nagle/Delayed-ACK stalls.
+    std::string frame;
+    frame.reserve(static_cast<size_t>(hl) + len + 2);
+    frame.append(hdr, static_cast<size_t>(hl));
+    frame.append(data, len);
+    frame.append("\r\n", 2);
+    size_t wire_sent = 0;
+    bool ok = send_all(s, frame.data(), frame.size(), &wire_sent);
+    if (out_payload_sent) {
+        size_t p_sent = (wire_sent > static_cast<size_t>(hl))
+            ? std::min<size_t>(len, wire_sent - static_cast<size_t>(hl))
+            : 0;
+        *out_payload_sent = p_sent;
+    }
+    return ok;
 }
 
 inline std::string openai_error_json(const std::string& msg, const std::string& type, const char* param, const char* code) {
@@ -471,8 +483,13 @@ inline void send_response(SOCKET s, int status, const std::string& content_type,
     if (!content_type.empty()) os << "Content-Type: " << content_type << "\r\n";
     os << "Content-Length: " << body.size() << "\r\n\r\n";
     std::string head = os.str();
-    (void)send_all(s, head.data(), head.size());
-    if (!body.empty()) (void)send_all(s, body.data(), body.size());
+    if (body.size() <= (4ull * 1024 * 1024)) {
+        head.append(body);
+        (void)send_all(s, head.data(), head.size());
+    } else {
+        (void)send_all(s, head.data(), head.size());
+        (void)send_all(s, body.data(), body.size());
+    }
 }
 
 inline std::string to_lower_ascii(std::string s) {
@@ -1413,6 +1430,10 @@ inline int run_server(ServerContext& ctx, std::atomic<bool>* stop_flag = nullptr
         int cli_len = sizeof(cli_addr);
         SOCKET cli = ::accept(listen_sock, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
         if (cli == INVALID_SOCKET) continue;
+        {
+            int nodelay = 1;
+            ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        }
 
         reap_finished();
         if (workers.size() >= MAX_WORKERS) {
