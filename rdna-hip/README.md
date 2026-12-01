@@ -91,11 +91,40 @@ All numbers below are measured on an AMD Radeon RX 9070 (`gfx1201`, Windows 11 x
 | `zh_instruct_leak` | 3.12 s | **581.3 tok/s** | 111.9 ms | 253.2 ms (**0.081**) | 263.8 ms (**0.085**) |
 | `zh_speed_120` (`speed=1.2`) | 5.90 s | **554.6 tok/s** | 122.8 ms | 454.8 ms (**0.077**) | 467.6 ms (**0.079**) |
 
-*`Q8I-G64` note:* `CosyVoice3_RDNA_Q8I.rcv3` weight files are unchanged from `v1.1` (where `--bench` measured `406–559 tok/s`, RTF `0.076–0.093` whole-file / `0.148` streaming); `v1.2` kernel optimizations apply identically to both `F16` and `Q8I`.
+*`Q8I-G64` note:* `CosyVoice3_RDNA_Q8I.rcv3` weight files are unchanged from `v1.1` (where `--bench` measured `406–559 tok/s`, RTF `0.076–0.093` whole-file / `0.148` streaming); `v1.2` kernel optimizations apply identically to both `F16` and `Q8I`. Note that `0.063–0.081` (24 kHz) / `0.066–0.085` (48 kHz+BWE) covers the 5 whole-file non-streaming cases; streaming `zh_long_stream` (`ct=125`) runs Flow DiT per 125-token chunk and measures `0.098–0.108` depending on prompt length and process priority.
+
+### Independent Warm HTTP Server Comparison: RDNA-HIP `v1.2` vs Vulkan F16 (`cosyvoice-server.exe`)
+
+Measured on the same AMD Radeon RX 9070 (`gfx1201`, Windows 11 x64, F16 weights, `stream=true`, `chunk_tokens=125`, `BelowNormal` priority, idle GPU, every sentence pre-warmed once before timing, 5 multilingual sentences × 20 seeds × 2 reversed-order rounds):
+
+#### A. Strict Same-Mode Comparison (Japanese `zero_shot` on Both Engines, Kana-Preprocessed)
+
+Because RDNA-HIP `v1.2` `auto` mode switches cross-language ZH/EN requests (with a Japanese voice prompt) to `cross_lingual` while Vulkan stays in `zero_shot`, **Japanese (`zero_shot` on both)** is the exact same-mode apples-to-apples speed comparison:
+
+| Metric (Same-Mode JA `zero_shot`) | Vulkan F16 (`cosyvoice-server`) | **RDNA-HIP `v1.2` (24 kHz)** | **RDNA-HIP `v1.2` (48 kHz + BWE)** |
+|---|---:|---:|---:|
+| Mean Request Wall Time | 0.94 s | **0.66 s (~30% faster)** | **0.69 s** |
+| Seconds per Voiced Audio Second | 0.292 | **0.203** | **0.211** |
+| Median TTFA | 0.55 s | **0.42 s** | **0.44 s** |
+
+#### B. Full 5-Sentence Multilingual Warm Suite & Resource Footprint (Mode Difference Noted)
+
+*Mode disclosure:* On ZH/EN sentences with a Japanese voice prompt, RDNA-HIP `v1.2` (`auto`) runs `cross_lingual` while Vulkan runs `zero_shot` (different prompt length and generated duration; Vulkan also produces trailing hallucinations/pauses on cross-language `zero_shot`).
+
+| Metric (Warm HTTP Suite, 2 Reversed Rounds) | Vulkan F16 (`cosyvoice-server`) | **RDNA-HIP `v1.2` (24 kHz)** | **RDNA-HIP `v1.2` (48 kHz + BWE)** |
+|---|---:|---:|---:|
+| Overall RTF (`s` / audio `s`, mode differs on ZH/EN) | 0.147–0.150 | **0.099–0.101** | **0.103–0.104** |
+| Median / p90 TTFA | 0.54–0.55 s / 0.58 s | **0.38–0.39 s / 0.42 s** | **0.40 s / 0.44 s** |
+| Server Startup to `/healthz` OK | 2.1–3.2 s | **1.0–1.5 s** | **1.0 s** |
+| Peak Dedicated VRAM / WDDM Shared RAM | 1,924 / 44 MiB | **1,917 / 116 MiB** | **1,983 / 116 MiB** |
+| Active Single-Core CPU Usage | 31–33% | **19%** | **19–20%** |
+| Peak Host System RAM | 2,397 MiB | **474–479 MiB (~5× lower)** | **480–491 MiB** |
+| ZH/EN ASR Error Screening (80 HTTP runs, FireRedASR2-AED) | 9 wrong + 25 partial (`34/80`) | **0 wrong + 1 partial (`79/80` clean)** | **0 wrong + 1 partial (`79/80` clean)** |
+| Slow-Speed Stress (`speed=0.25`, 100 s+ audio) | — | VRAM flat `2,099 MiB`; `3.91 s` (down from `4.89 s` in `v1.1`); post-stress probe `0.68–0.82 s` | Same VRAM profile |
 
 ### Persistent HTTP Streaming Server: Cold 1st Request vs Warm Steady-State (`v1.1` vs `v1.2`, F16, `chunk_tokens=125`)
 
-Measured back-to-back on the same RX 9070 over live HTTP `/v1/audio/speech` (`stream=true`, median of 3 fixed seeds per length tier):
+Measured back-to-back on the same RX 9070 over live HTTP `/v1/audio/speech` (`stream=true`, identical `instruct` mode on both versions, median of 3 fixed seeds per length tier):
 
 | Config (Prompt Length) | Cold 1st Req (`1.5–1.8 s`) | Warm Short (`~1.8 s`) | Warm Med (`~8.2–8.4 s`) | Warm XLong (`~17.2 s`) | Warm TTFA (Short / Med) |
 |---|---:|---:|---:|---:|---:|
@@ -104,7 +133,7 @@ Measured back-to-back on the same RX 9070 over live HTTP `/v1/audio/speech` (`st
 | **`v1.2` 48 kHz + BWE (8.04 s prompt)** | **656 ms (RTF 0.443)** | **293 ms (RTF 0.154)** | **900 ms (RTF 0.107)** | **2,176 ms (RTF 0.127)** | **285 ms / 457 ms** |
 | **`v1.2` 24 kHz (5.6 s prompt)** | **540 ms (RTF 0.365)** | **221 ms (RTF 0.114)** | **825 ms (RTF 0.098)** | **1,989 ms (RTF 0.116)** | **212 ms / 413 ms** |
 
-*Note on cold vs warm comparison:* Always compare warm-to-warm on the same prompt length, streaming mode (`stream=true` re-runs Flow DiT per 125-token chunk while whole-file `stream=false` runs Flow DiT once), and sample rate (`24 kHz` vs `48 kHz + BWE`). First-request cold overhead (`~300–400 ms` above warm) comes from one-time ROCm/rocBLAS lazy kernel initialization.
+*Note on cold vs warm comparison:* Always compare warm-to-warm on the same synthesis mode, prompt length, streaming setting, and sample rate (`24 kHz` vs `48 kHz + BWE`). First-request cold overhead (`~300–400 ms` above warm) comes from one-time ROCm/rocBLAS lazy kernel initialization.
 
 ### Precision & Quantization Audit
 
@@ -125,6 +154,7 @@ Measured back-to-back on the same RX 9070 over live HTTP `/v1/audio/speech` (`st
 2. **Pre-Encoded Voice Prompts Required:** `rdna_cosyvoice.exe` consumes pre-encoded `*_ref.gguf` voice prompts. To convert raw `.wav` recordings into `*_ref.gguf`, run `cosyvoice-cli --frontend-only` (from the parent `cosyvoice.cpp` build) with `campplus.onnx` and `speech_tokenizer_v3.onnx`.
 3. **Output Formats:** HTTP `/v1/audio/speech` outputs `wav` and `pcm` only (`mp3`, `opus`, `aac`, `flac`, `m4a`, `ogg` return HTTP `400 unsupported_format` to keep zero FFmpeg runtime dependencies).
 4. **GPU Fast-Sampler PRNG:** Default fast decode uses a deterministic GPU `SplitMix64` PRNG (reproducible per seed, distinct trajectory from CPU `std::mt19937`). Pass `--exact-cpu-rng` when strict `std::mt19937` parity is needed.
+5. **Japanese Kanji Frontend:** Upstream CosyVoice3-2512 weights frequently misread raw Japanese kanji if sent directly without kana conversion; convert Japanese kanji to hiragana/katakana in the caller frontend before synthesis for accurate pronunciation.
 
 ---
 
